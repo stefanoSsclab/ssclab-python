@@ -1,0 +1,169 @@
+"""Core enumerations for ssclab LP/MILP modeling and solving."""
+
+from __future__ import annotations
+
+from enum import Enum
+
+
+class GoalType(Enum):
+    """Optimization sense for the objective function."""
+
+    MAX = "max"
+    MIN = "min"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+class ConsType(Enum):
+    """Constraint / declaration relation type."""
+
+    EQ = "eq"
+    LE = "le"
+    GE = "ge"
+    INT = "integer"
+    BIN = "binary"
+    UPPER = "upper"
+    LOWER = "lower"
+    SEMICONT = "semicont"
+    SOS1 = "sos1"
+    SOS1_BIN = "sos1:bin"
+    SOS1_BIN_FORCE = "sos1:bin:force"
+    SOS1_INT = "sos1:int"
+    SOS2 = "sos2"
+    SOS2_BIN = "sos2:bin"
+    SOS2_BIN_FORCE = "sos2:bin:force"
+    SOS2_INT = "sos2:int"
+
+    @property
+    def is_sos(self) -> bool:
+        return self in (
+            ConsType.SOS1,
+            ConsType.SOS1_BIN,
+            ConsType.SOS1_BIN_FORCE,
+            ConsType.SOS1_INT,
+            ConsType.SOS2,
+            ConsType.SOS2_BIN,
+            ConsType.SOS2_BIN_FORCE,
+            ConsType.SOS2_INT,
+        )
+
+    def __str__(self) -> str:
+        return self.value
+
+
+class VarType(Enum):
+    """Variable domain type."""
+
+    REAL = "continuous"
+    INTEGER = "integer"
+    BINARY = "binary"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+class SosType(Enum):
+    """Special Ordered Set (SOS1 / SOS2) group variant."""
+
+    SOS1 = "sos1"
+    SOS1_BIN = "sos1:bin"
+    SOS1_BIN_FORCE = "sos1:bin:force"
+    SOS1_INT = "sos1:int"
+    SOS2 = "sos2"
+    SOS2_BIN = "sos2:bin"
+    SOS2_BIN_FORCE = "sos2:bin:force"
+    SOS2_INT = "sos2:int"
+
+    @property
+    def order(self) -> int:
+        return 1 if self.name.startswith("SOS1") else 2
+
+    @property
+    def is_forced(self) -> bool:
+        return self in (SosType.SOS1_BIN_FORCE, SosType.SOS2_BIN_FORCE)
+
+    @property
+    def is_binary(self) -> bool:
+        return self in (
+            SosType.SOS1_BIN,
+            SosType.SOS1_BIN_FORCE,
+            SosType.SOS2_BIN,
+            SosType.SOS2_BIN_FORCE,
+        )
+
+    @property
+    def is_integer(self) -> bool:
+        return self in (SosType.SOS1_INT, SosType.SOS2_INT)
+
+
+class SolutionType(Enum):
+    """Termination status returned by the LP/MILP solver."""
+
+    OPTIMUM = "optimal solution"
+    ILLIMITATUM = "Solution unlimited/optimal unlimited"
+    MAX_ITERATIUM = "Reached the maximum number of iterations"
+    MAX_NUM_SIMPLEX = "reached the maximum number of simplex"
+    VUOTUM = "no Solutions / Empty"
+    FEASIBLE = "Feasible solution"
+
+    # Standard aliases matching Java SolutionType static constants
+    OPTIMAL = OPTIMUM
+    INFEASIBLE = VUOTUM
+    UNBOUNDED = ILLIMITATUM
+    UNLIMITED = ILLIMITATUM
+    MAX_ITERATIONS = MAX_ITERATIUM
+
+    def __str__(self) -> str:
+        return self.value
+
+
+class FormatType(Enum):
+    """Input problem format selector."""
+
+    TEXT = "text"
+    MPS = "mps"
+    JSON = "json"
+
+
+class SolutionDetail(Enum):
+    """Optional sections to include in JSON solution output."""
+
+    INCLUDE_BOUNDS = "bounds"
+    INCLUDE_RELAXED = "relaxed"
+    INCLUDE_CONSTRAINT = "constraint"
+    INCLUDE_META = "meta"
+    INCLUDE_TYPEVAR = "typevar"
+    INCLUDE_DUAL_SOLUTION = "dual_solution"
+
+
+class Epsilon(Enum):
+    """Predefined numerical tolerance presets (matching Java EPSILON)."""
+
+    ZERO = 0.0
+    _1E_M16 = 1e-16
+    _1E_M15 = 1e-15
+    _1E_M14 = 1e-14
+    _1E_M13 = 1e-13
+    _1E_M12 = 1e-12
+    _1E_M11 = 1e-11
+    _1E_M10 = 1e-10
+    _1E_M9 = 1e-9
+    _1E_M8 = 1e-8
+    _1E_M7 = 1e-7
+    _1E_M6 = 1e-6
+    _1E_M5 = 1e-5
+    _1E_M4 = 1e-4
+    _1E_M3 = 1e-3
+    _1E_M2 = 1e-2
+
+    # Java-familiar alias
+    _ZERO = ZERO
+
+    @property
+    def numeric_value(self) -> float:
+        return float(self.value)
+
+
+# Alias for Java-familiar naming
+EPSILON = Epsilon

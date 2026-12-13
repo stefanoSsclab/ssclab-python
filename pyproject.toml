@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68", "wheel", "cython>=3.0", "numpy>=2.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ssclab"
+version = "0.1.0"
+description = "Python + Cython port of the SSC LP/MILP optimization library"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "cython>=3.0",
+    "pytest>=8.0",
+    "setuptools>=68",
+    "wheel",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

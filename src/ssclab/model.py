@@ -1,0 +1,573 @@
+"""LP/MILP problem representation: public model classes, PLProblem, and canonical MipModel."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from typing import Iterable, Sequence
+import numpy as np
+
+from .config import SolverConfig
+from .exceptions import LPException
+from .types import ConsType, GoalType, SosType, VarType
+
+
+# Internal MipModel variable type codes (int8 for Cython interop)
+VAR_CONTINUOUS = 0
+VAR_INTEGER = 1
+VAR_BINARY = 2
+
+SOS_TYPE_1 = 1
+SOS_TYPE_2 = 2
+
+
+@dataclass
+class Variable:
+    """Decision variable metadata and (after solve) optimal value."""
+
+    name: str = ""
+    var_type: VarType = VarType.REAL
+    lower: float = 0.0
+    upper: float = math.inf
+    is_free: bool = False
+    value: float = 0.0
+    _is_lower_modified: bool = field(default=False, repr=False)
+    is_semicont: bool = False
+    lower_semicont: float = 0.0
+    upper_semicont: float = math.inf
+
+    @property
+    def is_upper_infinite(self) -> bool:
+        return math.isinf(self.upper)
+
+    @property
+    def is_lower_infinite(self) -> bool:
+        return math.isinf(self.lower)
+
+    def reset_upper_lower(self) -> None:
+        self.lower = 0.0
+        self.upper = math.inf
+        self.is_free = False
+        self._is_lower_modified = False
+
+    def reset_lower(self) -> None:
+        self.lower = 0.0
+        self.is_free = False
+        self._is_lower_modified = False
+
+    def set_lower(self, lower: float | None) -> None:
+        if lower is None or math.isnan(lower):
+            self.lower = -math.inf
+        else:
+            self.lower = float(lower)
+        self._is_lower_modified = True
+
+    def set_upper(self, upper: float | None) -> None:
+        if upper is None or math.isnan(upper):
+            self.upper = math.inf
+        else:
+            self.upper = float(upper)
+
+    def configure_free(self) -> None:
+        if self._is_lower_modified:
+            if self.lower > self.upper:
+                raise LPException(
+                    f"Invalid variable bounds for '{self.name}': lower ({self.lower}) > upper ({self.upper})"
+                )
+        else:
+            if self.upper < 0.0:
+                self.lower = -math.inf
+        if math.isinf(self.lower):
+            self.is_free = True
+
+    def clone(self) -> Variable:
+        return Variable(
+            name=self.name,
+            var_type=self.var_type,
+            lower=self.lower,
+            upper=self.upper,
+            is_free=self.is_free,
+            value=self.value,
+            _is_lower_modified=self._is_lower_modified,
+            is_semicont=self.is_semicont,
+            lower_semicont=self.lower_semicont,
+            upper_semicont=self.upper_semicont,
+        )
+
+
+class LinearObjectiveFunction:
+    """Objective function defined by coefficient vector and optimization sense."""
+
+    def __init__(self, coefficients: Sequence[float] | np.ndarray, goal_type: GoalType) -> None:
+        if goal_type is None or not isinstance(goal_type, GoalType):
+            raise LPException("GoalType must be GoalType.MAX or GoalType.MIN")
+        if coefficients is None:
+            raise LPException("Objective coefficients must not be None")
+        self.goal_type: GoalType = goal_type
+        self.c: np.ndarray = np.asarray(coefficients, dtype=np.float64).copy()
+        if self.c.ndim != 1:
+            raise LPException("Objective coefficients must be a 1-D vector")
+
+    @property
+    def type(self) -> GoalType:
+        return self.goal_type
+
+
+class Constraint:
+    """Matrix-form constraint / bound / variable-type declaration."""
+
+    def __init__(
+        self,
+        a: Sequence[float] | np.ndarray,
+        rel: ConsType,
+        rhs: float,
+        name: str | None = None,
+    ) -> None:
+        if a is None:
+            raise LPException("Constraint LHS coefficients must not be None")
+        if rel is None or not isinstance(rel, ConsType):
+            raise LPException("Constraint relation must be a ConsType")
+        self.a: np.ndarray = np.asarray(a, dtype=np.float64).copy()
+        if self.a.ndim != 1:
+            raise LPException("Constraint LHS coefficients must be a 1-D vector")
+        self.rel: ConsType = rel
+        self.rhs: float = float(rhs)
+        self.name: str | None = name
+
+
+class ListConstraints:
+    """Mutable container of Constraint objects (matching Java ListConstraints)."""
+
+    def __init__(self, constraints: Iterable[Constraint] | None = None) -> None:
+        self._items: list[Constraint] = list(constraints) if constraints is not None else []
+
+    def add(self, constraint: Constraint) -> ListConstraints:
+        self._items.append(constraint)
+        return self
+
+    @property
+    def constraints(self) -> list[Constraint]:
+        return self._items
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __getitem__(self, idx: int) -> Constraint:
+        return self._items[idx]
+
+
+@dataclass
+class SosGroupVar:
+    name: str
+    index: int
+
+
+@dataclass
+class SosGroup:
+    """Special Ordered Set group of variables in a PLProblem."""
+
+    sos_type: SosType
+    vars: list[SosGroupVar] = field(default_factory=list)
+
+    def add_var(self, name: str, index: int) -> None:
+        self.vars.append(SosGroupVar(name=name, index=index))
+
+    def __len__(self) -> int:
+        return len(self.vars)
+
+    def clone(self) -> SosGroup:
+        return SosGroup(
+            sos_type=self.sos_type,
+            vars=[SosGroupVar(v.name, v.index) for v in self.vars],
+        )
+
+
+@dataclass
+class InternalConstraint:
+    """Normalized linear constraint (EQ, LE, or GE) stored inside PLProblem."""
+
+    ai: np.ndarray
+    bi: float
+    rel: ConsType
+    name: str | None = None
+
+    def __init__(
+        self,
+        ai: Sequence[float] | np.ndarray,
+        bi: float,
+        rel: ConsType,
+        name: str | None = None,
+    ) -> None:
+        if rel not in (ConsType.EQ, ConsType.LE, ConsType.GE):
+            raise LPException(f"InternalConstraint relation must be EQ, LE, or GE, got {rel}")
+        self.ai = np.asarray(ai, dtype=np.float64).copy()
+        self.bi = float(bi)
+        self.rel = rel
+        self.name = name
+
+    def clone(self) -> InternalConstraint:
+        return InternalConstraint(self.ai.copy(), self.bi, self.rel, self.name)
+
+
+class PLProblem:
+    """Parsed high-level LP/MILP formulation in original user coordinates."""
+
+    def __init__(self, num_vars: int, goal_type: GoalType = GoalType.MAX) -> None:
+        self.variables: list[Variable] = [Variable(name=f"X{j + 1}") for j in range(num_vars)]
+        self.c: np.ndarray = np.zeros(num_vars, dtype=np.float64)
+        self.goal_type: GoalType = goal_type
+        self.constraints: list[InternalConstraint] = []
+        self.sos_groups: list[SosGroup] = []
+
+    @property
+    def num_vars(self) -> int:
+        return len(self.variables)
+
+    @property
+    def num_constraints(self) -> int:
+        return len(self.constraints)
+
+    def set_var_name(self, index: int, name: str) -> None:
+        self.variables[index].name = name
+
+    def set_obj_coeff(self, index: int, value: float) -> None:
+        self.c[index] = float(value)
+
+    def add_constraint(self, constraint: InternalConstraint) -> None:
+        self.constraints.append(constraint)
+
+    def clone_variables(self) -> list[Variable]:
+        return [v.clone() for v in self.variables]
+
+    def configure_free(self) -> None:
+        for var in self.variables:
+            var.configure_free()
+
+    def configure_binary(self) -> None:
+        for var in self.variables:
+            if var.var_type == VarType.BINARY:
+                var.set_upper(1.0)
+                var.set_lower(0.0)
+
+    def configure_semicont(self) -> None:
+        for var in self.variables:
+            if var.is_semicont:
+                upper = var.upper
+                lower = var.lower
+                var.reset_lower()
+                var.upper_semicont = upper
+                var.lower_semicont = lower
+
+                if lower == 0.0 or upper == 0.0:
+                    raise LPException(
+                        f"Semicontinuous variable '{var.name}' cannot have zero bound (lower={lower}, upper={upper})"
+                    )
+                if lower <= 0.0 or upper <= 0.0:
+                    raise LPException(
+                        f"Semicontinuous variable '{var.name}' must have positive bounds (lower={lower}, upper={upper})"
+                    )
+                if (math.isinf(lower) or lower <= 0.0) and (math.isinf(upper) or upper >= 0.0):
+                    raise LPException(
+                        f"Semicontinuous variable '{var.name}' interval cannot contain zero"
+                    )
+
+    @property
+    def has_sos_groups(self) -> bool:
+        return len(self.sos_groups) > 0
+
+    def to_mip_model(self, is_milp: bool = False) -> MipModel:
+        """Convert this PLProblem into the canonical minimization MipModel."""
+        n = self.num_vars
+        m = self.num_constraints
+        maximize = self.goal_type == GoalType.MAX
+
+        obj = np.zeros(n, dtype=np.float64)
+        lb = np.zeros(n, dtype=np.float64)
+        ub = np.zeros(n, dtype=np.float64)
+        var_type = np.zeros(n, dtype=np.int8)
+        is_semicont = np.zeros(n, dtype=np.bool_)
+        semi_lower = np.zeros(n, dtype=np.float64)
+        semi_upper = np.full(n, math.inf, dtype=np.float64)
+        var_names: list[str] = []
+
+        for j, v in enumerate(self.variables):
+            cj = float(self.c[j])
+            obj[j] = -cj if maximize else cj
+            var_names.append(v.name)
+
+            if is_milp:
+                if v.var_type == VarType.BINARY:
+                    var_type[j] = VAR_BINARY
+                elif v.var_type == VarType.INTEGER:
+                    var_type[j] = VAR_INTEGER
+                else:
+                    var_type[j] = VAR_CONTINUOUS
+
+                if v.is_semicont:
+                    is_semicont[j] = True
+                    semi_lower[j] = v.lower_semicont
+                    semi_upper[j] = v.upper_semicont
+                    lb[j] = 0.0
+                    ub[j] = v.upper_semicont
+                else:
+                    lb[j] = v.lower
+                    ub[j] = v.upper
+            else:
+                var_type[j] = VAR_CONTINUOUS
+                lb[j] = v.lower
+                ub[j] = v.upper
+
+        row_col_idx: list[np.ndarray] = []
+        row_val: list[np.ndarray] = []
+        row_lhs = np.empty(m, dtype=np.float64)
+        row_rhs = np.empty(m, dtype=np.float64)
+
+        for i, ic in enumerate(self.constraints):
+            ai = ic.ai
+            nz_mask = np.abs(ai) > 1e-15
+            cols = np.nonzero(nz_mask)[0].astype(np.int32)
+            vals = ai[cols].astype(np.float64)
+            row_col_idx.append(cols)
+            row_val.append(vals)
+
+            bi = ic.bi
+            if ic.rel == ConsType.LE:
+                row_lhs[i] = -math.inf
+                row_rhs[i] = bi
+            elif ic.rel == ConsType.GE:
+                row_lhs[i] = bi
+                row_rhs[i] = math.inf
+            else:
+                row_lhs[i] = bi
+                row_rhs[i] = bi
+
+        sos_constraints: list[SosConstraint] = []
+        if is_milp and self.sos_groups:
+            for sg in self.sos_groups:
+                indices = np.array([gv.index for gv in sg.vars], dtype=np.int32)
+                sos_type = SOS_TYPE_1 if sg.sos_type.order == 1 else SOS_TYPE_2
+                sos_constraints.append(
+                    SosConstraint(
+                        sos_type=sos_type,
+                        forced=sg.sos_type.is_forced,
+                        binary=sg.sos_type.is_binary,
+                        var_indices=indices,
+                    )
+                )
+
+        return MipModel(
+            num_vars=n,
+            num_rows=m,
+            maximize=maximize,
+            obj=obj,
+            obj_offset=0.0,
+            lb=lb,
+            ub=ub,
+            var_type=var_type,
+            is_semicont=is_semicont,
+            semi_lower=semi_lower,
+            semi_upper=semi_upper,
+            var_names=var_names,
+            row_col_idx=row_col_idx,
+            row_val=row_val,
+            row_lhs=row_lhs,
+            row_rhs=row_rhs,
+            sos_constraints=sos_constraints,
+        )
+
+
+@dataclass(frozen=True)
+class SosConstraint:
+    """Canonical SOS1/SOS2 constraint stored inside MipModel."""
+
+    sos_type: int  # SOS_TYPE_1 or SOS_TYPE_2
+    forced: bool
+    binary: bool
+    var_indices: np.ndarray  # int32
+
+
+class MipModel:
+    """Canonical internal minimization LP/MILP model.
+
+    Always represents:
+        min  obj^T x + obj_offset
+        s.t. row_lhs[i] <= sum_k row_val[i][k] * x[row_col_idx[i][k]] <= row_rhs[i]
+             lb[j] <= x[j] <= ub[j]
+    plus integrality, semicontinuity, and SOS1/SOS2 constraints.
+    """
+
+    def __init__(
+        self,
+        num_vars: int,
+        num_rows: int,
+        maximize: bool,
+        obj: np.ndarray,
+        obj_offset: float,
+        lb: np.ndarray,
+        ub: np.ndarray,
+        var_type: np.ndarray,
+        is_semicont: np.ndarray,
+        semi_lower: np.ndarray,
+        semi_upper: np.ndarray,
+        var_names: Sequence[str],
+        row_col_idx: Sequence[np.ndarray],
+        row_val: Sequence[np.ndarray],
+        row_lhs: np.ndarray,
+        row_rhs: np.ndarray,
+        sos_constraints: Sequence[SosConstraint] | None = None,
+    ) -> None:
+        self.num_vars = int(num_vars)
+        self.num_rows = int(num_rows)
+        self.maximize = bool(maximize)
+        self.obj = np.ascontiguousarray(obj, dtype=np.float64)
+        self.obj_offset = float(obj_offset)
+        self.lb = np.ascontiguousarray(lb, dtype=np.float64)
+        self.ub = np.ascontiguousarray(ub, dtype=np.float64)
+        self.var_type = np.ascontiguousarray(var_type, dtype=np.int8)
+        self.is_semicont = np.ascontiguousarray(is_semicont, dtype=np.bool_)
+        self.semi_lower = np.ascontiguousarray(semi_lower, dtype=np.float64)
+        self.semi_upper = np.ascontiguousarray(semi_upper, dtype=np.float64)
+        self.var_names = tuple(var_names)
+        self.row_col_idx = [np.ascontiguousarray(c, dtype=np.int32) for c in row_col_idx]
+        self.row_val = [np.ascontiguousarray(v, dtype=np.float64) for v in row_val]
+        self.row_lhs = np.ascontiguousarray(row_lhs, dtype=np.float64)
+        self.row_rhs = np.ascontiguousarray(row_rhs, dtype=np.float64)
+        self.sos_constraints: tuple[SosConstraint, ...] = (
+            tuple(sos_constraints) if sos_constraints is not None else ()
+        )
+
+    def evaluate_original_objective(self, x: np.ndarray) -> float:
+        val = self.obj_offset + float(np.dot(self.obj, x[: self.num_vars]))
+        return -val if self.maximize else val
+
+    def to_original_objective(self, internal_obj: float) -> float:
+        if math.isinf(internal_obj) or math.isnan(internal_obj):
+            return internal_obj
+        return -internal_obj if self.maximize else internal_obj
+
+    def to_internal_objective(self, original_obj: float) -> float:
+        if math.isinf(original_obj) or math.isnan(original_obj):
+            return original_obj
+        return -original_obj if self.maximize else original_obj
+
+    def has_integer_or_binary_vars(self) -> bool:
+        return bool(np.any(self.var_type != VAR_CONTINUOUS))
+
+    def has_pure_integer_objective(self) -> bool:
+        if abs(self.obj_offset - round(self.obj_offset)) > 1e-12:
+            return False
+        for j in range(self.num_vars):
+            cj = float(self.obj[j])
+            if abs(cj) > 1e-12:
+                if self.var_type[j] == VAR_CONTINUOUS:
+                    return False
+                if abs(cj - round(cj)) > 1e-12:
+                    return False
+        return True
+
+    def snap_integers(self, x: np.ndarray) -> None:
+        for j in range(self.num_vars):
+            if self.var_type[j] != VAR_CONTINUOUS:
+                v = float(np.rint(x[j]))
+                x[j] = 0.0 if v == 0.0 else v
+            if self.is_semicont[j] and abs(x[j]) <= 1e-12:
+                x[j] = 0.0
+
+    def verify_feasibility(self, x: np.ndarray | None, cfg: SolverConfig) -> bool:
+        if x is None or len(x) < self.num_vars:
+            return False
+        p_tol = cfg.feas_check_tol
+        i_tol = cfg.int_tol
+
+        for j in range(self.num_vars):
+            v = float(x[j])
+            if math.isnan(v) or math.isinf(v):
+                return False
+            if self.is_semicont[j]:
+                at_zero = abs(v) <= p_tol
+                in_interval = (
+                    v >= self.semi_lower[j] - p_tol and v <= self.semi_upper[j] + p_tol
+                )
+                if not at_zero and not in_interval:
+                    return False
+            else:
+                if v < self.lb[j] - p_tol or v > self.ub[j] + p_tol:
+                    return False
+            vt = int(self.var_type[j])
+            if vt == VAR_BINARY:
+                if abs(v) > i_tol and abs(v - 1.0) > i_tol:
+                    return False
+            elif vt == VAR_INTEGER:
+                if abs(v - float(np.rint(v))) > i_tol:
+                    return False
+
+        for i in range(self.num_rows):
+            cols = self.row_col_idx[i]
+            vals = self.row_val[i]
+            act = float(np.dot(vals, x[cols])) if len(cols) > 0 else 0.0
+            lhs_i = float(self.row_lhs[i])
+            rhs_i = float(self.row_rhs[i])
+            s_lhs = abs(lhs_i) if abs(lhs_i) < 1e300 else 0.0
+            s_rhs = abs(rhs_i) if abs(rhs_i) < 1e300 else 0.0
+            scale = max(1.0, s_lhs, s_rhs)
+            tol = p_tol * scale
+            if not math.isinf(lhs_i) and act < lhs_i - tol:
+                return False
+            if not math.isinf(rhs_i) and act > rhs_i + tol:
+                return False
+
+        for sos in self.sos_constraints:
+            if not self._verify_sos(sos, x, p_tol, i_tol):
+                return False
+        return True
+
+    @staticmethod
+    def _verify_sos(sos: SosConstraint, x: np.ndarray, p_tol: float, i_tol: float) -> bool:
+        nz_count = 0
+        first_nz = -1
+        last_nz = -1
+        total = 0.0
+        for k, idx in enumerate(sos.var_indices):
+            v = float(x[int(idx)])
+            if sos.binary and abs(v) > i_tol and abs(v - 1.0) > i_tol:
+                return False
+            total += v
+            if abs(v) > p_tol:
+                nz_count += 1
+                if first_nz < 0:
+                    first_nz = k
+                last_nz = k
+
+        if sos.sos_type == SOS_TYPE_1:
+            if nz_count > 1:
+                return False
+            if sos.forced and abs(total - 1.0) > p_tol:
+                return False
+        else:
+            if nz_count > 2 or (nz_count == 2 and (last_nz - first_nz) > 1):
+                return False
+            if sos.forced and abs(total - 2.0) > p_tol:
+                return False
+        return True
+
+    def to_sparse_matrix(self):
+        """Build a Cython SparseMatrix representing this MipModel (>= 1 row)."""
+        from ._core.sparse_matrix import SparseMatrix
+
+        if self.num_rows == 0:
+            return SparseMatrix(
+                self.num_vars,
+                1,
+                [np.empty(0, dtype=np.int32)],
+                [np.empty(0, dtype=np.float64)],
+            )
+        return SparseMatrix(self.num_vars, self.num_rows, self.row_col_idx, self.row_val)
+
+    def copy_lb(self) -> np.ndarray:
+        return self.lb.copy()
+
+    def copy_ub(self) -> np.ndarray:
+        return self.ub.copy()
