@@ -438,6 +438,47 @@ class MipModel:
         self.sos_constraints: tuple[SosConstraint, ...] = (
             tuple(sos_constraints) if sos_constraints is not None else ()
         )
+        self.is_semicont_u8: np.ndarray = np.ascontiguousarray(self.is_semicont, dtype=np.bool_).view(np.uint8)
+        self._csr_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._locks_cache: tuple[np.ndarray, np.ndarray] | None = None
+
+    def get_csr_arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return cached flat contiguous CSR arrays (row_ptr, col_idx, val)."""
+        if self._csr_cache is None:
+            m = self.num_rows
+            row_ptr = np.empty(m + 1, dtype=np.int32)
+            row_ptr[0] = 0
+            total_nnz = 0
+            for i in range(m):
+                total_nnz += len(self.row_col_idx[i])
+                row_ptr[i + 1] = total_nnz
+            if total_nnz > 0:
+                col_idx = np.concatenate(self.row_col_idx).astype(np.int32, copy=False)
+                vals = np.concatenate(self.row_val).astype(np.float64, copy=False)
+                col_idx = np.ascontiguousarray(col_idx, dtype=np.int32)
+                vals = np.ascontiguousarray(vals, dtype=np.float64)
+            else:
+                col_idx = np.empty(0, dtype=np.int32)
+                vals = np.empty(0, dtype=np.float64)
+            self._csr_cache = (row_ptr, col_idx, vals)
+        return self._csr_cache
+
+    def get_locks(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return cached variable (up_locks, down_locks) computed in C nogil."""
+        if self._locks_cache is None:
+            from ._core._milp_kernels import compute_locks_fast
+
+            row_ptr, col_idx, vals = self.get_csr_arrays()
+            self._locks_cache = compute_locks_fast(
+                self.num_vars,
+                self.num_rows,
+                row_ptr,
+                col_idx,
+                vals,
+                self.row_lhs,
+                self.row_rhs,
+            )
+        return self._locks_cache
 
     def evaluate_original_objective(self, x: np.ndarray) -> float:
         val = self.obj_offset + float(np.dot(self.obj, x[: self.num_vars]))
@@ -469,58 +510,49 @@ class MipModel:
         return True
 
     def snap_integers(self, x: np.ndarray) -> None:
-        for j in range(self.num_vars):
-            if self.var_type[j] != VAR_CONTINUOUS:
-                v = float(np.rint(x[j]))
-                x[j] = 0.0 if v == 0.0 else v
-            if self.is_semicont[j] and abs(x[j]) <= 1e-12:
-                x[j] = 0.0
+        from ._core._milp_kernels import snap_integers_fast
+
+        if not x.flags["C_CONTIGUOUS"] or x.dtype != np.float64:
+            for j in range(self.num_vars):
+                if self.var_type[j] != VAR_CONTINUOUS:
+                    v = float(np.rint(x[j]))
+                    x[j] = 0.0 if v == 0.0 else v
+                if self.is_semicont[j] and abs(x[j]) <= 1e-12:
+                    x[j] = 0.0
+            return
+        snap_integers_fast(x, self.var_type, self.is_semicont_u8, self.num_vars)
 
     def verify_feasibility(self, x: np.ndarray | None, cfg: SolverConfig) -> bool:
         if x is None or len(x) < self.num_vars:
             return False
+        from ._core._milp_kernels import verify_feasibility_fast
+
         p_tol = cfg.feas_check_tol
         i_tol = cfg.int_tol
-
-        for j in range(self.num_vars):
-            v = float(x[j])
-            if math.isnan(v) or math.isinf(v):
-                return False
-            if self.is_semicont[j]:
-                at_zero = abs(v) <= p_tol
-                in_interval = (
-                    v >= self.semi_lower[j] - p_tol and v <= self.semi_upper[j] + p_tol
-                )
-                if not at_zero and not in_interval:
-                    return False
-            else:
-                if v < self.lb[j] - p_tol or v > self.ub[j] + p_tol:
-                    return False
-            vt = int(self.var_type[j])
-            if vt == VAR_BINARY:
-                if abs(v) > i_tol and abs(v - 1.0) > i_tol:
-                    return False
-            elif vt == VAR_INTEGER:
-                if abs(v - float(np.rint(v))) > i_tol:
-                    return False
-
-        for i in range(self.num_rows):
-            cols = self.row_col_idx[i]
-            vals = self.row_val[i]
-            act = float(np.dot(vals, x[cols])) if len(cols) > 0 else 0.0
-            lhs_i = float(self.row_lhs[i])
-            rhs_i = float(self.row_rhs[i])
-            s_lhs = abs(lhs_i) if abs(lhs_i) < 1e300 else 0.0
-            s_rhs = abs(rhs_i) if abs(rhs_i) < 1e300 else 0.0
-            scale = max(1.0, s_lhs, s_rhs)
-            tol = p_tol * scale
-            if not math.isinf(lhs_i) and act < lhs_i - tol:
-                return False
-            if not math.isinf(rhs_i) and act > rhs_i + tol:
-                return False
+        x_arr = np.ascontiguousarray(x, dtype=np.float64)
+        row_ptr, col_idx, vals = self.get_csr_arrays()
+        if not verify_feasibility_fast(
+            x_arr,
+            self.num_vars,
+            self.num_rows,
+            self.lb,
+            self.ub,
+            self.var_type,
+            self.is_semicont_u8,
+            self.semi_lower,
+            self.semi_upper,
+            row_ptr,
+            col_idx,
+            vals,
+            self.row_lhs,
+            self.row_rhs,
+            p_tol,
+            i_tol,
+        ):
+            return False
 
         for sos in self.sos_constraints:
-            if not self._verify_sos(sos, x, p_tol, i_tol):
+            if not self._verify_sos(sos, x_arr, p_tol, i_tol):
                 return False
         return True
 

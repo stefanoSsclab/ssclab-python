@@ -1,8 +1,11 @@
 from setuptools import Extension, find_packages, setup
 from Cython.Build import cythonize
+import numpy as np
 import sys
 
 extra_compile_args = ["/O2"] if sys.platform == "win32" else ["-O3"]
+numpy_includes = [np.get_include()]
+numpy_macros = [("NPY_NO_DEPRECATED_API", "NPY_1_7_API_VERSION")]
 
 extensions = [
     Extension(
@@ -28,6 +31,13 @@ extensions = [
     Extension(
         name="ssclab._core.cut_manager",
         sources=["src/ssclab/_core/cut_manager.pyx"],
+        extra_compile_args=extra_compile_args,
+    ),
+    Extension(
+        name="ssclab._core._milp_kernels",
+        sources=["src/ssclab/_core/_milp_kernels.pyx"],
+        include_dirs=numpy_includes,
+        define_macros=numpy_macros,
         extra_compile_args=extra_compile_args,
     ),
 ]

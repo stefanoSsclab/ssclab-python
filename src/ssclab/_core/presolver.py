@@ -34,18 +34,19 @@ class PostsolveMap:
     ) -> None:
         self.orig_num_vars = int(orig_num_vars)
         self.presolved_num_vars = int(presolved_num_vars)
-        self.orig_to_presolved = orig_to_presolved
-        self.presolved_to_orig = presolved_to_orig
-        self.orig_fixed_values = orig_fixed_values
+        self.orig_to_presolved = np.ascontiguousarray(orig_to_presolved, dtype=np.int32)
+        self.presolved_to_orig = np.ascontiguousarray(presolved_to_orig, dtype=np.int32)
+        self.orig_fixed_values = np.ascontiguousarray(orig_fixed_values, dtype=np.float64)
         self.orig_num_rows = int(orig_num_rows)
         self.presolved_row_to_orig = presolved_row_to_orig
 
     def unmap_solution(self, presolved_x: np.ndarray | None) -> np.ndarray:
-        orig_x = np.empty(self.orig_num_vars, dtype=np.float64)
-        for j in range(self.orig_num_vars):
-            pj = int(self.orig_to_presolved[j])
-            orig_x[j] = float(presolved_x[pj]) if (pj >= 0 and presolved_x is not None) else float(self.orig_fixed_values[j])
-        return orig_x
+        from ssclab._core._milp_kernels import unmap_solution_fast
+
+        if presolved_x is None:
+            return self.orig_fixed_values.copy()
+        px = np.ascontiguousarray(presolved_x, dtype=np.float64)
+        return unmap_solution_fast(px, self.orig_to_presolved, self.orig_fixed_values, self.orig_num_vars)
 
 
 class ConflictGraph:

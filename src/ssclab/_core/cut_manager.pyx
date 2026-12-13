@@ -704,7 +704,7 @@ cdef class CutManager:
             return
 
         frac_lits.sort(key=lambda l: (x_lp[l >> 1] if (l & 1) == 0 else (1.0 - x_lp[l >> 1])), reverse=True)
-        tries = len(frac_lits) if len(frac_lits) < 20 else 20
+        tries = <int>len(frac_lits) if len(frac_lits) < 20 else 20
 
         for s in range(tries):
             seed = frac_lits[s]

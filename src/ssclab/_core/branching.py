@@ -9,6 +9,10 @@ import numpy as np
 
 from ssclab.config import SolverConfig, SolverStats
 from ssclab.model import MipModel, SOS_TYPE_1, SosConstraint, VAR_CONTINUOUS
+from ssclab._core._milp_kernels import (
+    collect_and_score_frac_vars_fast,
+    find_semicont_violation_fast,
+)
 from ssclab._core.dual_simplex import DualSimplexSolver, LpStatus
 from ssclab._core.node_queue import PseudoCostTable
 
@@ -174,31 +178,46 @@ def select_branch(
             return dec
 
     # 2. Semicontinuous
-    for j in range(model.num_vars):
-        if model.is_semicont[j]:
-            v = float(x_lp[j])
-            if config.primal_tol < v < float(model.semi_lower[j]) - config.primal_tol:
-                up_lb = float(model.semi_lower[j])
-                if model.var_type[j] != VAR_CONTINUOUS:
-                    up_lb = math.ceil(up_lb - 1e-9)
-                return BranchDecision.branch_semi(j, v, up_lb)
+    x_arr = np.ascontiguousarray(x_lp, dtype=np.float64)
+    sc_j = find_semicont_violation_fast(
+        x_arr, model.is_semicont_u8, model.semi_lower, model.num_vars, config.primal_tol
+    )
+    if sc_j >= 0:
+        v = float(x_arr[sc_j])
+        up_lb = float(model.semi_lower[sc_j])
+        if model.var_type[sc_j] != VAR_CONTINUOUS:
+            up_lb = math.ceil(up_lb - 1e-9)
+        return BranchDecision.branch_semi(sc_j, v, up_lb)
 
-    # 3. Fractional integer/binary variables
-    frac_vars: list[int] = []
-    for j in range(model.num_vars):
-        if model.var_type[j] == VAR_CONTINUOUS:
-            continue
-        v = float(x_lp[j])
-        frac = v - math.floor(v)
-        if config.int_tol < frac < 1.0 - config.int_tol:
-            frac_vars.append(j)
+    # 3. Fractional integer/binary variables (collected & scored in C nogil)
+    g_dc = pseudo_costs._global_down_count
+    g_uc = pseudo_costs._global_up_count
+    g_d_avg = (pseudo_costs._global_down_sum / g_dc) if g_dc > 0 else 0.0
+    g_u_avg = (pseudo_costs._global_up_sum / g_uc) if g_uc > 0 else 0.0
 
-    if not frac_vars:
+    frac_idx, frac_scores = collect_and_score_frac_vars_fast(
+        x_arr,
+        model.var_type,
+        model.obj,
+        pseudo_costs._down_sum,
+        pseudo_costs._up_sum,
+        pseudo_costs._down_count,
+        pseudo_costs._up_count,
+        g_d_avg,
+        g_u_avg,
+        g_dc > 0,
+        g_uc > 0,
+        model.num_vars,
+        config.int_tol,
+    )
+
+    n_frac = len(frac_idx)
+    if n_frac == 0:
         return None
 
-    if len(frac_vars) == 1:
-        j = frac_vars[0]
-        v = float(x_lp[j])
+    if n_frac == 1:
+        j = int(frac_idx[0])
+        v = float(x_arr[j])
         fl = math.floor(v)
         cl = math.ceil(v)
         f_down = v - fl
@@ -206,10 +225,8 @@ def select_branch(
         u_est = node_obj + pseudo_costs.estimate_degradation(j, True, 1.0 - f_down)
         return BranchDecision.branch_int(j, v, fl, cl, d_est, u_est, d_est > u_est)
 
-    frac_vars.sort(
-        key=lambda j: pseudo_costs.score(j, float(x_lp[j]) - math.floor(float(x_lp[j])), abs(float(model.obj[j]))),
-        reverse=True,
-    )
+    order = np.argsort(-frac_scores, kind="mergesort")
+    frac_vars = [int(frac_idx[k]) for k in order]
 
     best_var = frac_vars[0]
     best_score = -1.0

@@ -8,6 +8,7 @@ import numpy as np
 
 from ssclab.config import BasisSnapshot, SolverConfig, SolverStats
 from ssclab.model import MipModel, VAR_BINARY, VAR_CONTINUOUS, VAR_INTEGER
+from ssclab._core._milp_kernels import try_rounding_fast
 from ssclab._core.dual_simplex import DualSimplexSolver, LpStatus
 from ssclab._core.presolver import PostsolveMap
 
@@ -31,66 +32,47 @@ def try_rounding(
 ) -> np.ndarray | None:
     """Attempt nearest-integer and lock-guided rounding; return verified original-space solution or None."""
     n = presolved.num_vars
-    if x_lp is None or len(x_lp) < n:
+    if x_lp is None or len(x_lp) < n or n == 0:
         return None
 
-    # Strategy 1: nearest integer rounding
-    cand1 = x_lp[:n].copy()
-    for j in range(n):
-        if presolved.var_type[j] != VAR_CONTINUOUS:
-            cand1[j] = _clamp(float(np.rint(cand1[j])), float(node_lb[j]), float(node_ub[j]))
-        if presolved.is_semicont[j]:
-            sl = float(presolved.semi_lower[j])
-            if cand1[j] < sl - config.primal_tol:
-                cand1[j] = sl if cand1[j] >= 0.5 * sl else 0.0
+    up_locks, down_locks = presolved.get_locks()
+    o_row_ptr, o_col_idx, o_vals = original.get_csr_arrays()
 
-    orig1 = post_map.unmap_solution(cand1)
-    original.snap_integers(orig1)
-    if original.verify_feasibility(orig1, config):
-        return orig1
-
-    # Strategy 2: lock-guided rounding
-    up_locks = np.zeros(n, dtype=np.int32)
-    down_locks = np.zeros(n, dtype=np.int32)
-    for i in range(presolved.num_rows):
-        has_l = not math.isinf(presolved.row_lhs[i])
-        has_r = not math.isinf(presolved.row_rhs[i])
-        cols = presolved.row_col_idx[i]
-        vals = presolved.row_val[i]
-        for k in range(len(cols)):
-            j = int(cols[k])
-            a = float(vals[k])
-            if has_r:
-                if a > 0.0:
-                    up_locks[j] += 1
-                elif a < 0.0:
-                    down_locks[j] += 1
-            if has_l:
-                if a > 0.0:
-                    down_locks[j] += 1
-                elif a < 0.0:
-                    up_locks[j] += 1
-
-    cand2 = x_lp[:n].copy()
-    for j in range(n):
-        if presolved.var_type[j] != VAR_CONTINUOUS:
-            val = float(cand2[j])
-            rv = float(np.rint(val))
-            if abs(val - rv) <= config.int_tol:
-                cand2[j] = rv
-            elif up_locks[j] < down_locks[j]:
-                cand2[j] = _clamp(math.ceil(val), float(node_lb[j]), float(node_ub[j]))
-            elif down_locks[j] < up_locks[j]:
-                cand2[j] = _clamp(math.floor(val), float(node_lb[j]), float(node_ub[j]))
-            else:
-                cand2[j] = _clamp(rv, float(node_lb[j]), float(node_ub[j]))
-
-    orig2 = post_map.unmap_solution(cand2)
-    original.snap_integers(orig2)
-    if original.verify_feasibility(orig2, config):
-        return orig2
-
-    return None
+    orig_cand, strategy = try_rounding_fast(
+        np.ascontiguousarray(x_lp, dtype=np.float64),
+        n,
+        presolved.var_type,
+        presolved.is_semicont_u8,
+        presolved.semi_lower,
+        np.ascontiguousarray(node_lb, dtype=np.float64),
+        np.ascontiguousarray(node_ub, dtype=np.float64),
+        up_locks,
+        down_locks,
+        post_map.orig_to_presolved,
+        post_map.orig_fixed_values,
+        original.num_vars,
+        original.num_rows,
+        original.lb,
+        original.ub,
+        original.var_type,
+        original.is_semicont_u8,
+        original.semi_lower,
+        original.semi_upper,
+        o_row_ptr,
+        o_col_idx,
+        o_vals,
+        original.row_lhs,
+        original.row_rhs,
+        config.primal_tol,
+        config.feas_check_tol,
+        config.int_tol,
+    )
+    if strategy == 0 or orig_cand is None:
+        return None
+    if original.sos_constraints:
+        if not original.verify_feasibility(orig_cand, config):
+            return None
+    return orig_cand
 
 
 def _restore_solver(

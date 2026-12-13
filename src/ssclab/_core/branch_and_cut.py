@@ -12,6 +12,10 @@ import numpy as np
 from ssclab.config import BasisSnapshot, SolverConfig, SolverStats
 from ssclab.model import MipModel, VAR_CONTINUOUS
 from ssclab.types import SolutionType
+from ssclab._core._milp_kernels import (
+    build_polish_bounds_fast,
+    is_discrete_feasible_fast,
+)
 from ssclab._core.branching import BranchAction, BranchDecision, select_branch
 from ssclab._core.cut_manager import Cut, CutManager
 from ssclab._core.dual_simplex import DualSimplexSolver, LpStatus
@@ -443,11 +447,22 @@ class BranchAndCutSolver:
                                     self.stats.nodes_pruned_by_bound += 1
                                     break
 
-                    orig_cand = self._post_map.unmap_solution(res.primal_values)
-                    if self.original_model.verify_feasibility(orig_cand, self.config) and self._try_update_incumbent(
-                        orig_cand, from_heuristic=False
+                    # Fast C-level discrete feasibility check before unmapping & verifying all original rows
+                    orig_cand = None
+                    if self._tree_model.sos_constraints or is_discrete_feasible_fast(
+                        res.primal_values,
+                        self._tree_model.var_type,
+                        self._tree_model.is_semicont_u8,
+                        self._tree_model.semi_lower,
+                        self._tree_model.num_vars,
+                        self.config.primal_tol,
+                        self.config.int_tol,
                     ):
-                        break
+                        orig_cand = self._post_map.unmap_solution(res.primal_values)
+                        if self.original_model.verify_feasibility(orig_cand, self.config) and self._try_update_incumbent(
+                            orig_cand, from_heuristic=False
+                        ):
+                            break
 
                     if self.config.enable_heuristics:
                         r_cand = try_rounding(
@@ -479,6 +494,8 @@ class BranchAndCutSolver:
                     )
 
                     if dec is None:
+                        if orig_cand is None:
+                            orig_cand = self._post_map.unmap_solution(res.primal_values)
                         if self.original_model.verify_feasibility(orig_cand, self.config):
                             self._try_update_incumbent(orig_cand, from_heuristic=False)
                         break
@@ -618,25 +635,16 @@ class BranchAndCutSolver:
             self.original_model.snap_integers(snapped)
             return snapped if self.original_model.verify_feasibility(snapped, self.config) else None
 
-        p_lb = np.empty(n, dtype=np.float64)
-        p_ub = np.empty(n, dtype=np.float64)
-        for j in range(n):
-            if self.original_model.var_type[j] != VAR_CONTINUOUS:
-                iv = float(np.rint(orig_x[j]))
-                if iv == 0.0:
-                    iv = 0.0
-                p_lb[j] = iv
-                p_ub[j] = iv
-            elif self.original_model.is_semicont[j]:
-                if abs(float(orig_x[j])) <= self.config.feas_check_tol:
-                    p_lb[j] = 0.0
-                    p_ub[j] = 0.0
-                else:
-                    p_lb[j] = max(float(self.original_model.lb[j]), float(self.original_model.semi_lower[j]))
-                    p_ub[j] = float(self.original_model.ub[j])
-            else:
-                p_lb[j] = float(self.original_model.lb[j])
-                p_ub[j] = float(self.original_model.ub[j])
+        p_lb, p_ub = build_polish_bounds_fast(
+            np.ascontiguousarray(orig_x, dtype=np.float64),
+            self.original_model.lb,
+            self.original_model.ub,
+            self.original_model.var_type,
+            self.original_model.is_semicont_u8,
+            self.original_model.semi_lower,
+            n,
+            self.config.feas_check_tol,
+        )
 
         for sos in self.original_model.sos_constraints:
             for v_idx in sos.var_indices:
