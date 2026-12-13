@@ -25,6 +25,11 @@ extensions = [
         sources=["src/ssclab/_core/dual_simplex.pyx"],
         extra_compile_args=extra_compile_args,
     ),
+    Extension(
+        name="ssclab._core.cut_manager",
+        sources=["src/ssclab/_core/cut_manager.pyx"],
+        extra_compile_args=extra_compile_args,
+    ),
 ]
 
 setup(

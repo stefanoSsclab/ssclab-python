@@ -9,6 +9,7 @@ from .exceptions import (
 )
 from .io.json_parser import JsonProblem
 from .lp import LP
+from .milp import MILP, MILPThreadsNumber
 from .model import (
     Constraint,
     InternalConstraint,
@@ -54,6 +55,8 @@ __all__ = [
     "LPException",
     "LinearObjectiveFunction",
     "ListConstraints",
+    "MILP",
+    "MILPThreadsNumber",
     "MipModel",
     "PLProblem",
     "ParseException",
