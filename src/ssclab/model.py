@@ -327,7 +327,7 @@ class PLProblem:
 
         for i, ic in enumerate(self.constraints):
             ai = ic.ai
-            nz_mask = np.abs(ai) > 1e-15
+            nz_mask = ai != 0.0
             cols = np.nonzero(nz_mask)[0].astype(np.int32)
             vals = ai[cols].astype(np.float64)
             row_col_idx.append(cols)

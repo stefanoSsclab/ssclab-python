@@ -7,6 +7,8 @@ from .exceptions import (
     SimplexException,
     SolutionNotAvailableException,
 )
+from .io.json_parser import JsonProblem
+from .lp import LP
 from .model import (
     Constraint,
     InternalConstraint,
@@ -46,7 +48,9 @@ __all__ = [
     "FormatType",
     "GoalType",
     "InternalConstraint",
+    "JsonProblem",
     "JsonSolution",
+    "LP",
     "LPException",
     "LinearObjectiveFunction",
     "ListConstraints",

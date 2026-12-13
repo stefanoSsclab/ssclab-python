@@ -20,6 +20,11 @@ extensions = [
         sources=["src/ssclab/_core/sparse_lu.pyx"],
         extra_compile_args=extra_compile_args,
     ),
+    Extension(
+        name="ssclab._core.dual_simplex",
+        sources=["src/ssclab/_core/dual_simplex.pyx"],
+        extra_compile_args=extra_compile_args,
+    ),
 ]
 
 setup(
