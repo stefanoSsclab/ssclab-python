@@ -18,7 +18,13 @@ Porting nativo in **Python + Cython (`nogil`)** del motore di ottimizzazione **L
   - Formati supportati: **Text** (inclusi doppi vincoli ed espressioni `[expr]`), **MPS** (inclusi `OBJSENSE`, `RANGES`, `BOUNDS`, `INTORG/INTEND`, `SOS`), **JSON** (`JsonProblem`) e **Matrice/Vincoli** (`LinearObjectiveFunction` + `Constraint` / `ListConstraints`).
   - Classi principali: `LP`, `MILP`, `MILPThreadsNumber`, `Solution`, `DualSolution`, `JsonSolution`.
 
-## Build e installazione locale
+## Installazione
+
+```bash
+pip install ssc-lp
+```
+
+## Build e installazione locale (sviluppo)
 
 Requisiti: Python >= 3.11 (64-bit) e compilatore C (su Windows: Visual Studio 2022 MSVC x64).
 

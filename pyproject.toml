@@ -3,7 +3,7 @@ requires = ["setuptools>=68", "wheel", "cython>=3.0", "numpy>=2.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ssclab"
+name = "ssc-lp"
 version = "1.0.0"
 description = "Python + Cython port of the SSC LP/MILP optimization library"
 readme = "README.md"
