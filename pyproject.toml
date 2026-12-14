@@ -16,8 +16,39 @@ dependencies = [
     "numpy>=2.0",
 ]
 
+keywords = [
+    "linear-programming",
+    "milp",
+    "simplex",
+    "optimization",
+    "branch-and-cut",
+    "operations-research",
+    "mps",
+    "sos1",
+    "sos2",
+    "cython",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Cython",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+
 [project.urls]
-Homepage = "https://www.ssclab.org/"
+Homepage = "https://www.ssclab.org/python/index.html"
+Documentation = "https://www.ssclab.org/python/doc.html"
+Examples = "https://www.ssclab.org/python/esempi.html"
+"Online Solver" = "https://online.ssclab.org/SscOnline/SolverWorld"
 Repository = "https://github.com/stefanoSsclab/ssclab-python"
 
 [project.optional-dependencies]

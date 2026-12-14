@@ -1,106 +1,122 @@
-# ssclab (Python + Cython)
+# SSC-LP for Python (`ssclab`)
 
-Porting nativo in **Python + Cython (`nogil`)** del motore di ottimizzazione **LP** e **MILP** della libreria Java `ssclab`.
+High-performance open-source **Linear Programming (LP)** and **Mixed-Integer Linear Programming (MILP)** optimization library for Python, powered by compiled **Cython (`nogil`)** native kernels.
 
-## Architettura
+- **Website & User Guide**: https://www.ssclab.org/python/index.html
+- **Documentation**: https://www.ssclab.org/python/doc.html
+- **Code Examples**: https://www.ssclab.org/python/esempi.html
+- **Online LP Solver**: https://online.ssclab.org/SscOnline/SolverWorld
+- **PyPI**: https://pypi.org/project/ssc-lp/
 
-- **Kernel Cython compilati (`src/ssclab/_core/`, `nogil`)**:
-  - `sparse_matrix.pyx`: matrice sparsa CSR+CSC dinamica per aggiunta/troncamento tagli.
-  - `sparse_lu.pyx`: fattorizzazione LU sparsa (Markowitz, singleton peeling, threshold pivoting, aggiornamenti PFI eta, `ftran`/`btran`).
-  - `dual_simplex.pyx`: Revised Dual Simplex a variabili limitate (DSE Forrest-Goldfarb, Harris two-pass, BFRT, Dual Phase 1 Maros, perturbazione anti-degenerazione, warm-start, hot-LU, strong-branch probe).
-  - `cut_manager.pyx`: tagli GMI, MIR, Lifted Knapsack Cover (DP lifting), Clique e Flow Cover con normalizzazione L2 e filtro di parallelismo.
-  - `_milp_kernels.pyx`: verifica ammissibilità CSR, rounding (nearest + lock-guided), unmapping, snapping e raccolta/scoring candidati branching in C `nogil`.
-- **Livello solver Python**:
-  - `presolver.py`: FBBT, fissaggio duale, rimozione righe ridondanti, conflict graph e VUB.
-  - `lp_solver.py`: presolve, equilibratura Ruiz, recupero soluzione duale nello spazio originale.
-  - `branch_and_cut.py`, `branching.py`, `heuristics.py`, `node_queue.py`: Branch-and-Cut single e multi-thread (`ThreadPoolExecutor` con rilascio GIL), SOS1/SOS2, variabili semicontinue, euristiche (Rounding, Diving, Feasibility Pump), polishing LP.
-- **Parser & Facade pubblica**:
-  - Formati supportati: **Text** (inclusi doppi vincoli ed espressioni `[expr]`), **MPS** (inclusi `OBJSENSE`, `RANGES`, `BOUNDS`, `INTORG/INTEND`, `SOS`), **JSON** (`JsonProblem`) e **Matrice/Vincoli** (`LinearObjectiveFunction` + `Constraint` / `ListConstraints`).
-  - Classi principali: `LP`, `MILP`, `MILPThreadsNumber`, `Solution`, `DualSolution`, `JsonSolution`.
+## Installation
 
-## Installazione
+Prebuilt binary wheels are available on PyPI for **Windows, Linux, and macOS** (Python 3.11, 3.12, 3.13, 64-bit) — no C compiler required:
 
 ```bash
 pip install ssc-lp
 ```
 
-## Build e installazione locale (sviluppo)
+*(Package name on PyPI: `ssc-lp` &bull; Python import name: `ssclab`)*
 
-Requisiti: Python >= 3.11 (64-bit) e compilatore C (su Windows: Visual Studio 2022 MSVC x64).
+## Key Features
 
-```powershell
-# Compilazione estensioni Cython in-place (sviluppo)
-.\.venv\Scripts\python.exe setup.py build_ext --inplace
+- **Compiled Cython (`nogil`) Core**: Sparse CSR/CSC matrix engine, Sparse Markowitz LU factorization, Revised Dual Simplex, Cutting Plane separation, and Branch-and-Cut hot-path kernels compiled to native C machine code with only `numpy` as a runtime dependency.
+- **LP & Exact Dual Solutions**: Presolve, automatic scaling, and original-space dual recovery (shadow prices, reduced costs, dual constraints, and strong duality).
+- **Full MILP Branch-and-Cut**: Integer, binary, semi-continuous (`sec`), semi-integer, and all 8 **Special Ordered Sets (`SOS1` / `SOS2`)** variants, with cutting planes, primal heuristics, LP relaxation access, and true multi-core parallelism (`MILPThreadsNumber`).
+- **4 Input Formats**:
+  - **Text** (algebraic syntax with double constraints `a <= expr <= b`, bracketed math expressions `[...]`, inline bounds, and wildcards `x*` / `ALL`)
+  - **JSON** (`JsonProblem` / Python `dict` / `.json` file)
+  - **Matrix** (`LinearObjectiveFunction`, `Constraint`, `ListConstraints`)
+  - **MPS** (fixed & free-field, `OBJSENSE`, `RANGES`, `BOUNDS`, `INTORG/INTEND`, `SOS`)
+- **Structured JSON Output**: Export primal, dual (`INCLUDE_DUAL_SOLUTION`), and relaxed (`INCLUDE_RELAXED`) solutions via `JsonSolution`.
 
-# Esecuzione suite di test completa
-.\.venv\Scripts\pytest.exe -v
+## Quick Examples
 
-# Creazione pacchetto wheel (.whl)
-.\.venv\Scripts\python.exe setup.py bdist_wheel
-```
-
-## Esempi rapidi
-
-### 1. Programmazione Lineare (`LP`) con soluzione duale e JSON
+### 1. Linear Programming (`LP`) with Dual Solution and JSON Output
 
 ```python
 from ssclab import LP, SolutionDetail, SolutionType
 
 problem = """
-max: 5 x1 + 4 x2
-     6 x1 + 4 x2 <= 24
-       x1 + 2 x2 <= 6
-     - x1 +   x2 <= 1
-              x2 <= 2
+max:  5 x1 + 4 x2
+c1:   6 x1 + 4 x2 <= 24
+c2:     x1 + 2 x2 <= 6
+c3:   - x1 +   x2 <= 1
+               x2 <= 2
 """
 
-lp = LP.from_text(problem)  # equivalente a LP(problem)
+lp = LP.from_text(problem)  # equivalent to LP(problem)
 status = lp.resolve()       # alias: lp.solve()
 
 if status == SolutionType.OPTIMAL:
     sol = lp.get_solution()
     dual = lp.get_dual_solution()
-    print("Ottimo:", sol.optimum_value, sol.as_dict())
-    print("Prezzi ombra:", dual.shadow_prices)
-    print("Costi ridotti:", dual.reduced_costs)
-    print(lp.get_solution_as_json(
-        SolutionDetail.INCLUDE_META,
-        SolutionDetail.INCLUDE_CONSTRAINT,
-        SolutionDetail.INCLUDE_DUAL_SOLUTION,
-    ).formatted(True))
+    print("Optimal value:", sol.optimum_value, sol.as_dict())
+    print("Shadow prices:", dual.shadow_prices)
+    print("Reduced costs:", dual.reduced_costs)
+    print(
+        lp.get_solution_as_json(
+            SolutionDetail.INCLUDE_META,
+            SolutionDetail.INCLUDE_CONSTRAINT,
+            SolutionDetail.INCLUDE_DUAL_SOLUTION,
+        ).formatted(True)
+    )
 ```
 
-### 2. Programmazione Lineare Mista Intera (`MILP`) multi-thread da file MPS
+### 2. Multi-Threaded Mixed-Integer Linear Programming (`MILP`) from MPS
 
 ```python
 from pathlib import Path
-from ssclab import MILP, FormatType, MILPThreadsNumber, SolutionType
+from ssclab import MILP, MILPThreadsNumber, SolutionType
 
 milp = (
-    MILP.from_mps_file(Path("problema.mps"))  # equivalente a MILP(Path("problema.mps"), FormatType.MPS)
+    MILP.from_mps_file(Path("problem.mps"))
     .set_threads_number(MILPThreadsNumber.N_4)
 )
 status = milp.resolve()
 
 if status == SolutionType.OPTIMAL:
-    print("Ottimo intero:", milp.solution.value)
-    print("Ottimo rilassato:", milp.relaxed_solution.value)
-    print("Statistiche:", milp.stats)
+    print("Integer optimum:", milp.solution.value)
+    print("LP relaxation:  ", milp.relaxed_solution.value)
+    print("Solver stats:   ", milp.stats)
 ```
 
-### 3. Costruzione programmatica (Matrice / Vincoli) con SOS2
+### 3. Programmatic Matrix Format with Custom-Ordered `SOS2`
 
 ```python
 import math
-from ssclab import Constraint, ConsType, GoalType, LinearObjectiveFunction, ListConstraints, MILP
+from ssclab import (
+    MILP,
+    Constraint,
+    ConsType,
+    GoalType,
+    LinearObjectiveFunction,
+    ListConstraints,
+)
 
 fo = LinearObjectiveFunction([10, 1, 10], GoalType.MAX)
 lc = ListConstraints()
 lc.add(Constraint([1, 1, 1], ConsType.LE, 10))
 lc.add(Constraint([5, 5, 5], ConsType.UPPER, math.nan))
-lc.add(Constraint([3, 1, 2], ConsType.SOS2, math.nan))  # ordine personalizzato (X2, X3, X1)
+lc.add(Constraint([3, 1, 2], ConsType.SOS2, math.nan))  # custom adjacency order: X2, X3, X1
 
 milp = MILP.from_constraints(fo, lc)
 milp.resolve()
-print("Ottimo:", milp.solution.value)  # 100.0
+print("Optimal value:", milp.solution.value)  # 100.0
 ```
+
+## Building from Source (Development)
+
+Requirements: Python >= 3.11 (64-bit) and a C compiler (MSVC 2022 on Windows, GCC on Linux, Clang on macOS).
+
+```bash
+git clone https://github.com/stefanoSsclab/ssclab-python.git
+cd ssclab-python
+pip install -e ".[dev]"
+python setup.py build_ext --inplace
+pytest -v
+```
+
+## License
+
+Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) for details.
