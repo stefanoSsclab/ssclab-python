@@ -11,3 +11,7 @@ dist/
 .pytest_cache/
 .vscode/
 examples/
+note_nuova_versione.txt
+benchmark/
+benchmark_results/
+run_benchmark_python.bat

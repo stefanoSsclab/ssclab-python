@@ -16,6 +16,7 @@ from ssclab.model import (
     SosConstraint,
     VAR_BINARY,
     VAR_CONTINUOUS,
+    VAR_INTEGER,
 )
 
 
@@ -54,33 +55,63 @@ class ConflictGraph:
 
     def __init__(self, num_vars: int) -> None:
         self.num_vars = int(num_vars)
-        self._adj: dict[int, list[int]] = {}
+        self._adj: list[list[int] | None] = [None] * (2 * self.num_vars)
+        self._edge_count = 0
 
     def add_conflict(self, lit_a: int, lit_b: int) -> None:
-        if lit_a == lit_b:
+        if lit_a == lit_b or lit_a < 0 or lit_b < 0 or lit_a >= len(self._adj) or lit_b >= len(self._adj):
             return
         self._add_edge(lit_a, lit_b)
         self._add_edge(lit_b, lit_a)
 
     def _add_edge(self, u: int, v: int) -> None:
-        cur = self._adj.get(u)
+        cur = self._adj[u]
         if cur is None:
             self._adj[u] = [v]
+            self._edge_count += 1
             return
         if v in cur or len(cur) >= 64:
             return
         cur.append(v)
+        self._edge_count += 1
 
     def get_neighbors(self, lit: int) -> list[int]:
-        return self._adj.get(lit, [])
+        if lit < 0 or lit >= len(self._adj):
+            return []
+        nb = self._adj[lit]
+        return nb if nb is not None else []
 
     def are_conflicting(self, lit_a: int, lit_b: int) -> bool:
-        nb = self._adj.get(lit_a)
+        if lit_a < 0 or lit_a >= len(self._adj):
+            return False
+        nb = self._adj[lit_a]
         return nb is not None and lit_b in nb
 
     @property
     def is_empty(self) -> bool:
-        return len(self._adj) == 0
+        return self._edge_count == 0
+
+    def to_csr_arrays(self) -> tuple[np.ndarray, np.ndarray]:
+        """Export conflict graph as flat contiguous int32 CSR arrays (cg_ptr, cg_adj) for C nogil NodePropagator."""
+        num_lits = len(self._adj)
+        cg_ptr = np.empty(num_lits + 1, dtype=np.int32)
+        cg_ptr[0] = 0
+        total = 0
+        for u in range(num_lits):
+            nb = self._adj[u]
+            if nb is not None:
+                total += len(nb)
+            cg_ptr[u + 1] = total
+        cg_adj = np.empty(total, dtype=np.int32)
+        if total > 0:
+            pos = 0
+            for u in range(num_lits):
+                nb = self._adj[u]
+                if nb is not None:
+                    k = len(nb)
+                    cg_adj[pos : pos + k] = nb
+                    pos += k
+        return cg_ptr, cg_adj
 
 
 @dataclass(frozen=True)
@@ -497,6 +528,10 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
     p_ub = ub[presolved_to_orig] if p_vars > 0 else np.empty(0, dtype=np.float64)
     p_type = var_type[presolved_to_orig] if p_vars > 0 else np.empty(0, dtype=np.int8)
     p_semi = is_semi[presolved_to_orig] if p_vars > 0 else np.empty(0, dtype=np.bool_)
+    if p_vars > 0:
+        bin_promo = (p_type == VAR_INTEGER) & (~p_semi) & (p_lb >= -1e-9) & (p_ub <= 1.0 + 1e-9)
+        if np.any(bin_promo):
+            p_type[bin_promo] = VAR_BINARY
     p_semi_lb = semi_lb[presolved_to_orig] if p_vars > 0 else np.empty(0, dtype=np.float64)
     p_semi_ub = semi_ub[presolved_to_orig] if p_vars > 0 else np.empty(0, dtype=np.float64)
     p_names = [orig.var_names[oj] for oj in presolved_to_orig_list]
@@ -614,6 +649,15 @@ def _extract_conflicts(model: MipModel, tol: float) -> ConflictGraph:
     return cg
 
 
+def _is_binary_like(model: MipModel, j: int) -> bool:
+    vt = int(model.var_type[j])
+    if vt == VAR_BINARY:
+        return True
+    if vt == VAR_INTEGER:
+        return float(model.lb[j]) >= -1e-9 and float(model.ub[j]) <= 1.0 + 1e-9
+    return False
+
+
 def _extract_vubs(model: MipModel) -> dict[int, VubInfo]:
     vub_map: dict[int, VubInfo] = {}
     for i in range(model.num_rows):
@@ -624,9 +668,11 @@ def _extract_vubs(model: MipModel) -> dict[int, VubInfo]:
         j0, j1 = int(cols[0]), int(cols[1])
         a0, a1 = float(vals[0]), float(vals[1])
 
-        if model.var_type[j0] != VAR_BINARY and model.var_type[j1] == VAR_BINARY:
+        b0 = _is_binary_like(model, j0)
+        b1 = _is_binary_like(model, j1)
+        if not b0 and b1:
             cont_col, bin_col, a_cont, a_bin = j0, j1, a0, a1
-        elif model.var_type[j1] != VAR_BINARY and model.var_type[j0] == VAR_BINARY:
+        elif not b1 and b0:
             cont_col, bin_col, a_cont, a_bin = j1, j0, a1, a0
         else:
             continue
@@ -638,11 +684,15 @@ def _extract_vubs(model: MipModel) -> dict[int, VubInfo]:
             coeff = -a_bin / a_cont
             constant = float(model.row_rhs[i]) / a_cont
             if abs(constant) <= 1e-9 and coeff > 0.0:
-                vub_map[cont_col] = VubInfo(bin_col, coeff, 0.0)
+                prev = vub_map.get(cont_col)
+                if prev is None or coeff < prev.coeff:
+                    vub_map[cont_col] = VubInfo(bin_col, coeff, 0.0)
 
         if not math.isinf(model.row_lhs[i]) and a_cont < -1e-12 and a_bin > 1e-12:
             coeff = a_bin / (-a_cont)
             constant = (-float(model.row_lhs[i])) / (-a_cont)
             if abs(constant) <= 1e-9 and coeff > 0.0:
-                vub_map[cont_col] = VubInfo(bin_col, coeff, 0.0)
+                prev = vub_map.get(cont_col)
+                if prev is None or coeff < prev.coeff:
+                    vub_map[cont_col] = VubInfo(bin_col, coeff, 0.0)
     return vub_map

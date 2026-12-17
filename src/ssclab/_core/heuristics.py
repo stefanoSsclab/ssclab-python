@@ -246,3 +246,85 @@ def try_feasibility_pump(
         x_cur = res.primal_values
 
     return None
+
+
+def try_rins(
+    tree_model: MipModel,
+    original: MipModel,
+    post_map: PostsolveMap,
+    x_lp: np.ndarray | None,
+    incumbent_orig: np.ndarray | None,
+    config: SolverConfig,
+) -> np.ndarray | None:
+    """Relaxation Induced Neighborhood Search (RINS): fix integer/binary variables agreeing
+    between current LP relaxation and best incumbent, then solve a bounded single-threaded sub-MIP.
+    """
+    n = tree_model.num_vars
+    if x_lp is None or incumbent_orig is None or n == 0 or tree_model.sos_constraints:
+        return None
+
+    sub_lb = tree_model.copy_lb()
+    sub_ub = tree_model.copy_ub()
+    fixed = 0
+    free_int = 0
+    total_int = 0
+
+    for j in range(n):
+        if tree_model.var_type[j] == VAR_CONTINUOUS or tree_model.is_semicont[j]:
+            continue
+        if sub_ub[j] - sub_lb[j] <= 1e-6:
+            continue
+        total_int += 1
+        orig_j = int(post_map.presolved_to_orig[j])
+        inc_val = float(np.rint(incumbent_orig[orig_j]))
+        if abs(float(x_lp[j]) - inc_val) <= 1e-4 and inc_val >= sub_lb[j] - 1e-6 and inc_val <= sub_ub[j] + 1e-6:
+            sub_lb[j] = inc_val
+            sub_ub[j] = inc_val
+            fixed += 1
+        else:
+            free_int += 1
+
+    max_free = min(80, max(10, (3 * total_int) // 4))
+    if fixed < 3 or free_int < 1 or free_int > max_free:
+        return None
+
+    sub_model = MipModel(
+        num_vars=n,
+        num_rows=tree_model.num_rows,
+        maximize=tree_model.maximize,
+        obj=tree_model.obj,
+        obj_offset=tree_model.obj_offset,
+        lb=sub_lb,
+        ub=sub_ub,
+        var_type=tree_model.var_type,
+        is_semicont=tree_model.is_semicont,
+        semi_lower=tree_model.semi_lower,
+        semi_upper=tree_model.semi_upper,
+        var_names=tree_model.var_names,
+        row_col_idx=tree_model.row_col_idx,
+        row_val=tree_model.row_val,
+        row_lhs=tree_model.row_lhs,
+        row_rhs=tree_model.row_rhs,
+        sos_constraints=tree_model.sos_constraints,
+    )
+
+    from ssclab._core.branch_and_cut import BranchAndCutSolver
+
+    try:
+        sub_out = BranchAndCutSolver(sub_model, config.for_rins_sub_mip(150)).solve()
+    except Exception:
+        return None
+
+    if sub_out.incumbent_values is None:
+        return None
+
+    orig_cand = post_map.unmap_solution(sub_out.incumbent_values)
+    original.snap_integers(orig_cand)
+    if not original.verify_feasibility(orig_cand, config):
+        return None
+
+    cand_obj = original.to_internal_objective(original.evaluate_original_objective(orig_cand))
+    inc_obj = original.to_internal_objective(original.evaluate_original_objective(incumbent_orig))
+    if cand_obj < inc_obj - 1e-7:
+        return orig_cand
+    return None

@@ -173,7 +173,7 @@ cdef class CutManager:
     ):
         cdef int k, j, p, clean_len = 0
         cdef double v, av, max_abs = 0.0, min_abs = INFINITY, norm_sq = 0.0, lhs_val = 0.0
-        cdef double norm, inv_norm, norm_rhs, violation
+        cdef double norm, inv_norm, norm_rhs, violation, max_ratio
         cdef int[::1] cv
         cdef double[::1] vv
 
@@ -190,7 +190,8 @@ cdef class CutManager:
 
         if clean_len == 0 or norm_sq <= 1e-24:
             return None
-        if max_abs / min_abs > 1e5:
+        max_ratio = 1e6 if (cut_type == CutType.FLOW_COVER or cut_type == CutType.MIR) else 1e5
+        if max_abs / min_abs > max_ratio:
             return None
 
         norm = sqrt(norm_sq)
@@ -228,7 +229,7 @@ cdef class CutManager:
 
         if self.num_vars > 0:
             self._generate_gmi_cuts(solver, &x_arr[0], &lb_arr[0], &ub_arr[0], min_efficacy, candidates)
-            self._generate_mir_cuts(&x_arr[0], &lb_arr[0], &ub_arr[0], min_efficacy, candidates)
+            self._generate_mir_cuts(&x_arr[0], &lb_arr[0], &ub_arr[0], min_efficacy, is_root, candidates)
             self._generate_cover_cuts(&x_arr[0], &lb_arr[0], &ub_arr[0], min_efficacy, candidates)
             if self.conflict_graph is not None and not self.conflict_graph.is_empty:
                 self._generate_clique_cuts(&x_arr[0], &lb_arr[0], &ub_arr[0], min_efficacy, candidates)
@@ -384,6 +385,7 @@ cdef class CutManager:
         const double* node_lb,
         const double* node_ub,
         double min_efficacy,
+        bint is_root,
         list out,
     ):
         cdef int i, rlen
@@ -405,6 +407,175 @@ cdef class CutManager:
             if not isinf(rlhs[i]):
                 self._try_mir_on_row(&rcols[0], &rvals[0], rlen, -1.0, -rlhs[i], x_lp, node_lb, node_ub, min_efficacy, out)
 
+        if is_root and self.num_rows >= 2 and self.num_vars > 0:
+            self._generate_aggregated_mir_cuts(x_lp, node_lb, node_ub, min_efficacy, out)
+
+    cdef void _generate_aggregated_mir_cuts(
+        self,
+        const double* x_lp,
+        const double* node_lb,
+        const double* node_ub,
+        double min_efficacy,
+        list out,
+    ):
+        """Marchand-Wolsey 2-row aggregation + c-MIR at root: cancels active continuous linking variables."""
+        cdef const double[::1] rlhs = self.model.row_lhs
+        cdef const double[::1] rrhs = self.model.row_rhs
+        cdef const signed char[::1] vtype = self.model.var_type
+        csr_row_ptr_arr, csr_col_idx_arr, csr_val_arr = self.model.get_csr_arrays()
+        csc_col_ptr_arr, csc_col_rows_arr = self.model.get_propagation_csc(self.num_rows, 48)
+        if csr_col_idx_arr.shape[0] == 0 or csc_col_rows_arr.shape[0] == 0:
+            return
+
+        cdef const int[::1] row_ptr = csr_row_ptr_arr
+        cdef const int[::1] col_idx = csr_col_idx_arr
+        cdef const double[::1] col_val = csr_val_arr
+        cdef const int[::1] csc_ptr = csc_col_ptr_arr
+        cdef const int[::1] csc_rows = csc_col_rows_arr
+
+        cdef int m = self.num_rows
+        cdef int r1, r2, s1, s2, e1, e2, k, p, q, v, c, agg_len, pairs_tried = 0, max_pairs = 400
+        cdef int dir1, dir2, d1_idx, d2_idx
+        cdef double act, lhs_r, rhs_r, slack, a1, a2, mult, b1, b2, agg_rhs, val
+        cdef int agg_cols[200]
+        cdef double agg_vals[200]
+        cdef unsigned char* tight_flags = <unsigned char*>calloc(m, sizeof(unsigned char))
+        if tight_flags == NULL:
+            return
+
+        try:
+            # Bit 1: RHS tight (<= rhs), Bit 2: LHS tight (>= lhs, i.e. -row <= -lhs)
+            for r1 in range(m):
+                s1 = row_ptr[r1]
+                e1 = row_ptr[r1 + 1]
+                if e1 - s1 < 2 or e1 - s1 > 48:
+                    continue
+                act = 0.0
+                for k in range(s1, e1):
+                    act += col_val[k] * x_lp[col_idx[k]]
+                rhs_r = rrhs[r1]
+                lhs_r = rlhs[r1]
+                if not isinf(rhs_r):
+                    slack = rhs_r - act
+                    if slack <= 1e-3 * (1.0 + fabs(rhs_r)):
+                        tight_flags[r1] |= 1
+                if not isinf(lhs_r):
+                    slack = act - lhs_r
+                    if slack <= 1e-3 * (1.0 + fabs(lhs_r)):
+                        tight_flags[r1] |= 2
+
+            for r1 in range(m):
+                if pairs_tried >= max_pairs:
+                    break
+                if tight_flags[r1] == 0:
+                    continue
+                s1 = row_ptr[r1]
+                e1 = row_ptr[r1 + 1]
+                # Find an active continuous linking variable in r1
+                for k in range(s1, e1):
+                    if pairs_tried >= max_pairs:
+                        break
+                    v = col_idx[k]
+                    if vtype[v] != VAR_CONTINUOUS:
+                        continue
+                    if (not isinf(node_lb[v])) and fabs(x_lp[v] - node_lb[v]) <= 1e-6:
+                        continue
+                    if (not isinf(node_ub[v])) and fabs(node_ub[v] - x_lp[v]) <= 1e-6:
+                        continue
+                    a1 = col_val[k]
+                    if fabs(a1) <= 1e-9:
+                        continue
+
+                    # Scan partner rows containing continuous var v
+                    for p in range(csc_ptr[v], csc_ptr[v + 1]):
+                        if pairs_tried >= max_pairs:
+                            break
+                        r2 = csc_rows[p]
+                        if r2 <= r1 or tight_flags[r2] == 0:
+                            continue
+                        s2 = row_ptr[r2]
+                        e2 = row_ptr[r2 + 1]
+                        a2 = 0.0
+                        for q in range(s2, e2):
+                            if col_idx[q] == v:
+                                a2 = col_val[q]
+                                break
+                        if fabs(a2) <= 1e-9:
+                            continue
+
+                        # Try valid (dir1, dir2) sign combinations where mult > 0 cancels v
+                        for d1_idx in range(2):
+                            if d1_idx == 0:
+                                if (tight_flags[r1] & 1) == 0:
+                                    continue
+                                dir1 = 1
+                                b1 = rrhs[r1]
+                            else:
+                                if (tight_flags[r1] & 2) == 0:
+                                    continue
+                                dir1 = -1
+                                b1 = -rlhs[r1]
+                            for d2_idx in range(2):
+                                if d2_idx == 0:
+                                    if (tight_flags[r2] & 1) == 0:
+                                        continue
+                                    dir2 = 1
+                                    b2 = rrhs[r2]
+                                else:
+                                    if (tight_flags[r2] & 2) == 0:
+                                        continue
+                                    dir2 = -1
+                                    b2 = -rlhs[r2]
+                                mult = -(dir1 * a1) / (dir2 * a2)
+                                if mult <= 1e-3 or mult >= 1e3:
+                                    continue
+
+                                pairs_tried += 1
+                                agg_len = 0
+                                for q in range(s1, e1):
+                                    c = col_idx[q]
+                                    val = dir1 * col_val[q]
+                                    if not self.in_nz[c]:
+                                        self.in_nz[c] = 1
+                                        self.nz_idx[agg_len] = c
+                                        agg_len += 1
+                                        self.dense_cut[c] = val
+                                    else:
+                                        self.dense_cut[c] += val
+                                for q in range(s2, e2):
+                                    c = col_idx[q]
+                                    val = mult * dir2 * col_val[q]
+                                    if not self.in_nz[c]:
+                                        self.in_nz[c] = 1
+                                        self.nz_idx[agg_len] = c
+                                        agg_len += 1
+                                        self.dense_cut[c] = val
+                                    else:
+                                        self.dense_cut[c] += val
+
+                                # Compact nonzeros into local stack buffer before clearing dense_cut
+                                agg_rhs = b1 + mult * b2
+                                c = 0
+                                for q in range(agg_len):
+                                    if fabs(self.dense_cut[self.nz_idx[q]]) > 1e-12:
+                                        if c < 200:
+                                            agg_cols[c] = self.nz_idx[q]
+                                            agg_vals[c] = self.dense_cut[self.nz_idx[q]]
+                                        c += 1
+                                self._clear_dense(agg_len)
+
+                                if 2 <= c <= 200:
+                                    self._try_mir_on_row(
+                                        agg_cols, agg_vals, c, 1.0, agg_rhs,
+                                        x_lp, node_lb, node_ub, min_efficacy, out
+                                    )
+                                if pairs_tried >= max_pairs:
+                                    break
+                            if pairs_tried >= max_pairs:
+                                break
+        finally:
+            free(tight_flags)
+
     cdef void _try_mir_on_row(
         self,
         const int* cols,
@@ -418,10 +589,11 @@ cdef class CutManager:
         double min_efficacy,
         list out,
     ):
-        cdef int k, s, j, js, trials, nz_count
+        cdef int k, s, t, j, js, trials, pass_idx, nz_count
         cdef double b_prime = rhs, a, frac, scale, b_hat, f0, floor_b, one_minus_f0, a_hat, fl, fj, alpha, cut_rhs
-        cdef bint fin_lb, fin_ub, has_frac_int = False
+        cdef bint fin_lb, fin_ub, has_frac_int = False, dup
         cdef unsigned char complemented[200]
+        cdef double tried_scales[6]
         cdef const signed char[::1] vtype = self.model.var_type
 
         for k in range(length):
@@ -447,66 +619,82 @@ cdef class CutManager:
         if not has_frac_int:
             return
 
+        # Try up to 6 distinct integer scales: pass 0 = fractional integer vars, pass 1 = other integer vars
         trials = 0
-        for s in range(length):
-            if trials >= 4:
+        for pass_idx in range(2):
+            if trials >= 6:
                 break
-            js = cols[s]
-            if vtype[js] == VAR_CONTINUOUS:
-                continue
-            frac = x_lp[js] - floor(x_lp[js])
-            if frac <= 0.02 or frac >= 0.98:
-                continue
-            scale = fabs(vals[s])
-            if scale < 1e-8:
-                continue
-            trials += 1
-
-            b_hat = b_prime / scale
-            floor_b = floor(b_hat)
-            f0 = b_hat - floor_b
-            if f0 < 1e-4 or f0 > 1.0 - 1e-4:
-                continue
-            one_minus_f0 = 1.0 - f0
-
-            nz_count = 0
-            cut_rhs = floor_b
-
-            for k in range(length):
-                j = cols[k]
-                a = (row_sign * vals[k]) * (-1.0 if complemented[k] else 1.0)
-                a_hat = a / scale
-                if vtype[j] != VAR_CONTINUOUS:
-                    fl = floor(a_hat)
-                    fj = a_hat - fl
-                    alpha = fl + ((fj - f0) / one_minus_f0 if fj > f0 else 0.0)
-                else:
-                    alpha = (a_hat / one_minus_f0) if a_hat < 0.0 else 0.0
-                if fabs(alpha) <= 1e-13:
+            for s in range(length):
+                if trials >= 6:
+                    break
+                js = cols[s]
+                if vtype[js] == VAR_CONTINUOUS:
                     continue
-                if complemented[k]:
-                    if not self.in_nz[j]:
-                        self.in_nz[j] = 1
-                        self.nz_idx[nz_count] = j
-                        nz_count += 1
-                        self.dense_cut[j] = -alpha
-                    else:
-                        self.dense_cut[j] -= alpha
-                    cut_rhs -= alpha * node_ub[j]
+                frac = x_lp[js] - floor(x_lp[js])
+                if pass_idx == 0:
+                    if frac <= 0.02 or frac >= 0.98:
+                        continue
                 else:
-                    if not self.in_nz[j]:
-                        self.in_nz[j] = 1
-                        self.nz_idx[nz_count] = j
-                        nz_count += 1
-                        self.dense_cut[j] = alpha
-                    else:
-                        self.dense_cut[j] += alpha
-                    cut_rhs += alpha * node_lb[j]
+                    if 0.02 < frac < 0.98:
+                        continue
+                scale = fabs(vals[s])
+                if scale < 1e-8:
+                    continue
+                dup = False
+                for t in range(trials):
+                    if fabs(tried_scales[t] - scale) <= 1e-9 * (1.0 + scale):
+                        dup = True
+                        break
+                if dup:
+                    continue
+                tried_scales[trials] = scale
+                trials += 1
 
-            cut = self._build_validated_cut(nz_count, cut_rhs, CutType.MIR, x_lp, min_efficacy)
-            self._clear_dense(nz_count)
-            if cut is not None:
-                out.append(cut)
+                b_hat = b_prime / scale
+                floor_b = floor(b_hat)
+                f0 = b_hat - floor_b
+                if f0 < 1e-4 or f0 > 1.0 - 1e-4:
+                    continue
+                one_minus_f0 = 1.0 - f0
+
+                nz_count = 0
+                cut_rhs = floor_b
+
+                for k in range(length):
+                    j = cols[k]
+                    a = (row_sign * vals[k]) * (-1.0 if complemented[k] else 1.0)
+                    a_hat = a / scale
+                    if vtype[j] != VAR_CONTINUOUS:
+                        fl = floor(a_hat)
+                        fj = a_hat - fl
+                        alpha = fl + ((fj - f0) / one_minus_f0 if fj > f0 else 0.0)
+                    else:
+                        alpha = (a_hat / one_minus_f0) if a_hat < 0.0 else 0.0
+                    if fabs(alpha) <= 1e-13:
+                        continue
+                    if complemented[k]:
+                        if not self.in_nz[j]:
+                            self.in_nz[j] = 1
+                            self.nz_idx[nz_count] = j
+                            nz_count += 1
+                            self.dense_cut[j] = -alpha
+                        else:
+                            self.dense_cut[j] -= alpha
+                        cut_rhs -= alpha * node_ub[j]
+                    else:
+                        if not self.in_nz[j]:
+                            self.in_nz[j] = 1
+                            self.nz_idx[nz_count] = j
+                            nz_count += 1
+                            self.dense_cut[j] = alpha
+                        else:
+                            self.dense_cut[j] += alpha
+                        cut_rhs += alpha * node_lb[j]
+
+                cut = self._build_validated_cut(nz_count, cut_rhs, CutType.MIR, x_lp, min_efficacy)
+                self._clear_dense(nz_count)
+                if cut is not None:
+                    out.append(cut)
 
     cdef void _generate_cover_cuts(
         self,
@@ -791,10 +979,12 @@ cdef class CutManager:
         double min_efficacy,
         list out,
     ):
-        cdef int k, j, z, nz_count
+        """Generalized minimal Flow Cover (C+ / N-): keeps nonnegative outflow terms (a < 0) on LHS even if ub = +inf."""
+        cdef int k, j, z, nz_count, idx_pos
         cdef double a, adj_rhs = rhs, m_sum = 0.0, mj, lam, coeff_z, cut_rhs
 
         flow_idx = []
+        neg_terms = []
         for k in range(length):
             j = cols[k]
             a = row_sign * vals[k]
@@ -807,15 +997,21 @@ cdef class CutManager:
                 and node_ub[vub.bin_var] <= 1.0 + 1e-9
             ):
                 flow_idx.append(k)
+            elif a < -1e-9:
+                if node_lb[j] >= -1e-9:
+                    # Outflow term a * x_j <= 0: keep directly on LHS (valid even when node_ub[j] == +inf)
+                    neg_terms.append(k)
+                elif not isinf(node_ub[j]):
+                    adj_rhs -= a * node_ub[j]
+                elif vub is not None and node_ub[vub.bin_var] <= 1.0 + 1e-9:
+                    adj_rhs -= a * vub.coeff
+                else:
+                    return
             else:
                 if a > 0.0:
                     if isinf(node_lb[j]):
                         return
                     adj_rhs -= a * node_lb[j]
-                elif a < 0.0:
-                    if isinf(node_ub[j]):
-                        return
-                    adj_rhs -= a * node_ub[j]
 
         if len(flow_idx) < 2 or adj_rhs <= 1e-9:
             return
@@ -832,8 +1028,21 @@ cdef class CutManager:
             if m_sum > adj_rhs + 1e-6:
                 break
 
+        if m_sum <= adj_rhs + 1e-6:
+            return
+
+        # Minimalize cover so m_j >= lam holds for every j in C+ (soundness guarantee)
+        for idx_pos in range(len(cover) - 1, -1, -1):
+            k = cover[idx_pos]
+            j = cols[k]
+            a = row_sign * vals[k]
+            mj = a * self.vub_map[j].coeff
+            if m_sum - mj > adj_rhs + 1e-6:
+                cover.pop(idx_pos)
+                m_sum -= mj
+
         lam = m_sum - adj_rhs
-        if lam <= 1e-6:
+        if lam <= 1e-6 or len(cover) < 2:
             return
 
         nz_count = 0
@@ -861,6 +1070,17 @@ cdef class CutManager:
                 else:
                     self.dense_cut[z] -= coeff_z
                 cut_rhs -= coeff_z
+
+        for k in neg_terms:
+            j = cols[k]
+            a = row_sign * vals[k]
+            if not self.in_nz[j]:
+                self.in_nz[j] = 1
+                self.nz_idx[nz_count] = j
+                nz_count += 1
+                self.dense_cut[j] = a
+            else:
+                self.dense_cut[j] += a
 
         cut = self._build_validated_cut(nz_count, cut_rhs, CutType.FLOW_COVER, x_lp, min_efficacy)
         self._clear_dense(nz_count)
@@ -891,7 +1111,7 @@ cdef class CutManager:
         return (<double>cut.efficacy) + 0.1 * obj_par + 0.05 * int_support
 
     cdef list _select_and_filter(self, list candidates, int max_cuts, double min_efficacy):
-        cdef int max_allowed_density, k
+        cdef int max_allowed_density, max_gmi_nnz, k, clen
         cdef double obj_norm, cos_val, max_par = self.config.max_cut_parallelism
         cdef const int[::1] ca
         cdef const double[::1] va
@@ -906,10 +1126,23 @@ cdef class CutManager:
         if max_allowed_density < 50:
             max_allowed_density = 50
 
-        filtered = [
-            c for c in candidates
-            if c.efficacy >= min_efficacy and (len(c.cols) <= max_allowed_density or c.efficacy >= 0.05)
-        ]
+        max_gmi_nnz = <int>(0.25 * self.num_vars)
+        if max_gmi_nnz < 30:
+            max_gmi_nnz = 30
+        elif max_gmi_nnz > 80:
+            max_gmi_nnz = 80
+
+        filtered = []
+        for c in candidates:
+            if c.efficacy < min_efficacy:
+                continue
+            clen = <int>len(c.cols)
+            if c.cut_type == CutType.GMI:
+                if clen > 120 or (clen > max_gmi_nnz and c.efficacy < 0.25):
+                    continue
+            elif clen > max_allowed_density and c.efficacy < 0.05:
+                continue
+            filtered.append(c)
         if not filtered:
             return []
 

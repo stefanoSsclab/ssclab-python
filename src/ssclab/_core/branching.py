@@ -10,8 +10,8 @@ import numpy as np
 from ssclab.config import SolverConfig, SolverStats
 from ssclab.model import MipModel, SOS_TYPE_1, SosConstraint, VAR_CONTINUOUS
 from ssclab._core._milp_kernels import (
-    collect_and_score_frac_vars_fast,
     find_semicont_violation_fast,
+    select_branch_candidates_fast,
 )
 from ssclab._core.dual_simplex import DualSimplexSolver, LpStatus
 from ssclab._core.node_queue import PseudoCostTable
@@ -43,8 +43,13 @@ class BranchDecision:
         return BranchDecision(action=BranchAction.PRUNE_NODE)
 
     @staticmethod
-    def resolve_tightened() -> BranchDecision:
-        return BranchDecision(action=BranchAction.RESOLVE_TIGHTENED)
+    def resolve_tightened(var_idx: int = -1, new_lb: float = 0.0, new_ub: float = 0.0) -> BranchDecision:
+        return BranchDecision(
+            action=BranchAction.RESOLVE_TIGHTENED,
+            var_idx=var_idx,
+            down_bound=new_lb,
+            up_bound=new_ub,
+        )
 
     @staticmethod
     def branch_int(
@@ -157,9 +162,17 @@ def _check_sos_branch(
     return None
 
 
+def _clamp_val(v: float, lo: float, hi: float) -> float:
+    if not math.isinf(lo) and v < lo:
+        return lo
+    if not math.isinf(hi) and v > hi:
+        return hi
+    return v
+
+
 def select_branch(
     model: MipModel,
-    solver: DualSimplexSolver,
+    solver: DualSimplexSolver | None,
     pseudo_costs: PseudoCostTable,
     x_lp: np.ndarray,
     node_lb: np.ndarray,
@@ -178,7 +191,7 @@ def select_branch(
             return dec
 
     # 2. Semicontinuous
-    x_arr = np.ascontiguousarray(x_lp, dtype=np.float64)
+    x_arr = x_lp if (x_lp.dtype == np.float64 and x_lp.flags.c_contiguous) else np.ascontiguousarray(x_lp, dtype=np.float64)
     sc_j = find_semicont_violation_fast(
         x_arr, model.is_semicont_u8, model.semi_lower, model.num_vars, config.primal_tol
     )
@@ -189,67 +202,79 @@ def select_branch(
             up_lb = math.ceil(up_lb - 1e-9)
         return BranchDecision.branch_semi(sc_j, v, up_lb)
 
-    # 3. Fractional integer/binary variables (collected & scored in C nogil)
-    g_dc = pseudo_costs._global_down_count
-    g_uc = pseudo_costs._global_up_count
-    g_d_avg = (pseudo_costs._global_down_sum / g_dc) if g_dc > 0 else 0.0
-    g_u_avg = (pseudo_costs._global_up_sum / g_uc) if g_uc > 0 else 0.0
+    # 3. Fractional integer/binary variables (single-pass C nogil evaluation; zero sort/alloc on ~99% fast-path)
+    nlb_arr = node_lb if (node_lb.dtype == np.float64 and node_lb.flags.c_contiguous) else np.ascontiguousarray(node_lb, dtype=np.float64)
+    nub_arr = node_ub if (node_ub.dtype == np.float64 and node_ub.flags.c_contiguous) else np.ascontiguousarray(node_ub, dtype=np.float64)
+    d_sum, u_sum, d_cnt, u_cnt, g_d_avg, g_u_avg, has_g_d, has_g_u = pseudo_costs.arrays_view()
 
-    frac_idx, frac_scores = collect_and_score_frac_vars_fast(
+    use_sb = (
+        solver is not None
+        and config.enable_strong_branching
+        and model.num_vars >= 4
+        and stats.lp_solves < config.max_simplexes // 2
+    )
+
+    (
+        n_frac,
+        best_var,
+        best_d_deg,
+        best_u_deg,
+        need_sb,
+        out_idx,
+        out_scores,
+        out_ddeg,
+        out_udeg,
+        out_rel,
+    ) = select_branch_candidates_fast(
         x_arr,
+        nlb_arr,
+        nub_arr,
         model.var_type,
         model.obj,
-        pseudo_costs._down_sum,
-        pseudo_costs._up_sum,
-        pseudo_costs._down_count,
-        pseudo_costs._up_count,
+        d_sum,
+        u_sum,
+        d_cnt,
+        u_cnt,
         g_d_avg,
         g_u_avg,
-        g_dc > 0,
-        g_uc > 0,
+        has_g_d,
+        has_g_u,
+        config.reliability_threshold,
+        use_sb,
         model.num_vars,
         config.int_tol,
     )
 
-    n_frac = len(frac_idx)
     if n_frac == 0:
         return None
 
-    if n_frac == 1:
-        j = int(frac_idx[0])
-        v = float(x_arr[j])
+    if not need_sb:
+        v = _clamp_val(float(x_arr[best_var]), float(node_lb[best_var]), float(node_ub[best_var]))
         fl = math.floor(v)
         cl = math.ceil(v)
-        f_down = v - fl
-        d_est = node_obj + pseudo_costs.estimate_degradation(j, False, f_down)
-        u_est = node_obj + pseudo_costs.estimate_degradation(j, True, 1.0 - f_down)
-        return BranchDecision.branch_int(j, v, fl, cl, d_est, u_est, d_est > u_est)
+        d_est = node_obj + best_d_deg
+        u_est = node_obj + best_u_deg
+        return BranchDecision.branch_int(best_var, v, fl, cl, d_est, u_est, d_est > u_est)
 
-    order = np.argsort(-frac_scores, kind="mergesort")
-    frac_vars = [int(frac_idx[k]) for k in order]
-
-    best_var = frac_vars[0]
+    best_var = int(out_idx[0])
     best_score = -1.0
-    best_down_obj = node_obj
-    best_up_obj = node_obj
+    best_down_obj = node_obj + float(out_ddeg[0])
+    best_up_obj = node_obj + float(out_udeg[0])
 
-    use_sb = (
-        config.enable_strong_branching
-        and model.num_vars >= 4
-        and stats.lp_solves < config.max_simplexes // 2
-    )
     max_sb_cands = config.strong_branch_candidates_root if depth <= 4 else config.strong_branch_candidates_tree
     sb_evaluated = 0
     non_improving = 0
 
-    for j in frac_vars:
-        v = float(x_lp[j])
-        fl = math.floor(v)
-        cl = math.ceil(v)
-        f_down = v - fl
-        f_up = 1.0 - f_down
+    for k in range(n_frac):
+        j = int(out_idx[k])
+        if out_rel[k] == 0 and sb_evaluated < max_sb_cands:
+            v = _clamp_val(float(x_arr[j]), float(node_lb[j]), float(node_ub[j]))
+            fl = math.floor(v)
+            cl = math.ceil(v)
+            f_down = v - fl
+            f_up = 1.0 - f_down
 
-        if use_sb and sb_evaluated < max_sb_cands and not pseudo_costs.is_reliable(j, config.reliability_threshold):
+            assert solver is not None
             sb_evaluated += 1
             stats.strong_branch_calls += 1
 
@@ -269,21 +294,23 @@ def select_branch(
             if down_fathomed and up_fathomed:
                 return BranchDecision.prune()
             if down_fathomed:
-                node_lb[j] = max(float(node_lb[j]), cl)
-                return BranchDecision.resolve_tightened()
+                if cl > float(node_lb[j]) + 1e-9:
+                    node_lb[j] = cl
+                    return BranchDecision.resolve_tightened(j, cl, float(node_ub[j]))
             if up_fathomed:
-                node_ub[j] = min(float(node_ub[j]), fl)
-                return BranchDecision.resolve_tightened()
+                if fl < float(node_ub[j]) - 1e-9:
+                    node_ub[j] = fl
+                    return BranchDecision.resolve_tightened(j, float(node_lb[j]), fl)
 
             deg_down = (
                 max(0.0, down_res.obj_val - node_obj)
                 if down_res.status == LpStatus.OPTIMAL
-                else pseudo_costs.estimate_degradation(j, False, f_down)
+                else float(out_ddeg[k])
             )
             deg_up = (
                 max(0.0, up_res.obj_val - node_obj)
                 if up_res.status == LpStatus.OPTIMAL
-                else pseudo_costs.estimate_degradation(j, True, f_up)
+                else float(out_udeg[k])
             )
 
             if down_res.status == LpStatus.OPTIMAL:
@@ -303,14 +330,17 @@ def select_branch(
                 if non_improving >= 4:
                     break
         else:
-            score = pseudo_costs.score(j, f_down, abs(float(model.obj[j])))
+            score = float(out_scores[k])
             if score > best_score:
                 best_score = score
                 best_var = j
-                best_down_obj = node_obj + pseudo_costs.estimate_degradation(j, False, f_down)
-                best_up_obj = node_obj + pseudo_costs.estimate_degradation(j, True, f_up)
+                best_down_obj = node_obj + float(out_ddeg[k])
+                best_up_obj = node_obj + float(out_udeg[k])
+            if sb_evaluated >= max_sb_cands:
+                # Remaining entries in out_scores are sorted descending, so no later entry can beat score
+                break
 
-    v = float(x_lp[best_var])
+    v = _clamp_val(float(x_arr[best_var]), float(node_lb[best_var]), float(node_ub[best_var]))
     fl = math.floor(v)
     cl = math.ceil(v)
     return BranchDecision.branch_int(best_var, v, fl, cl, best_down_obj, best_up_obj, best_down_obj > best_up_obj)

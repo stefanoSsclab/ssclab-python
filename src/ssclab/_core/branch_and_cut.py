@@ -2,24 +2,30 @@
 
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import threading
 import time
 import numpy as np
 
 from ssclab.config import BasisSnapshot, SolverConfig, SolverStats
-from ssclab.model import MipModel, VAR_CONTINUOUS
+from ssclab.exceptions import SimplexException
+from ssclab.model import MipModel, VAR_BINARY, VAR_CONTINUOUS
 from ssclab.types import SolutionType
 from ssclab._core._milp_kernels import (
+    BoundDelta,
+    NodePropagator,
     build_polish_bounds_fast,
     is_discrete_feasible_fast,
+    materialize_bounds_fast,
 )
 from ssclab._core.branching import BranchAction, BranchDecision, select_branch
 from ssclab._core.cut_manager import Cut, CutManager
-from ssclab._core.dual_simplex import DualSimplexSolver, LpStatus
-from ssclab._core.heuristics import try_diving, try_feasibility_pump, try_rounding
+from ssclab._core.dual_simplex import DualSimplexSolver, LpResult, LpStatus
+from ssclab._core.heuristics import try_diving, try_feasibility_pump, try_rins, try_rounding
+from ssclab._core.lp_solver import LpSolver
 from ssclab._core.node_queue import NodeQueue, PseudoCostTable, SearchNode
 from ssclab._core.presolver import ConflictGraph, PostsolveMap, VubInfo, presolve
 
@@ -71,6 +77,8 @@ class BranchAndCutSolver:
         self.stats = SolverStats()
 
         self._incumbent_lock = threading.Lock()
+        self._unresolved_lock = threading.Lock()
+        self._rins_lock = threading.Lock()
         self._tree_model: MipModel | None = None
         self._post_map: PostsolveMap | None = None
         self._conflict_graph: ConflictGraph | None = None
@@ -78,11 +86,16 @@ class BranchAndCutSolver:
         self._pseudo_costs: PseudoCostTable | None = None
         self._queue: NodeQueue | None = None
         self._pure_integer_objective: bool = False
+        self._prop_rows_limit: int = 0
+        self._prop_csc: tuple[np.ndarray, np.ndarray] | None = None
+        self._cg_csr: tuple[np.ndarray, np.ndarray] | None = None
+        self._next_rins_node: int = 250
 
         self._relaxed_values: np.ndarray | None = None
         self._incumbent_values: np.ndarray | None = None
         self._incumbent_internal_obj: float = math.inf
         self._global_cutoff: float = math.inf
+        self._min_unresolved_bound: float = math.inf
         self._hit_max_simplex: bool = False
         self._worker_error: bool = False
 
@@ -112,7 +125,15 @@ class BranchAndCutSolver:
         if orig_root.status == LpStatus.ITERATION_LIMIT:
             return SolveOutcome(SolutionType.MAX_ITERATIUM, None, None, self.stats)
         if orig_root.status != LpStatus.OPTIMAL or orig_root.primal_values is None:
-            return SolveOutcome(SolutionType.VUOTUM, None, None, self.stats)
+            orig_root = self._solve_model_lp_fallback(self.original_model, self.original_model.lb, self.original_model.ub, -math.inf)
+            if orig_root.status == LpStatus.INFEASIBLE:
+                return SolveOutcome(SolutionType.VUOTUM, None, None, self.stats)
+            if orig_root.status == LpStatus.UNBOUNDED:
+                return SolveOutcome(SolutionType.ILLIMITATUM, None, None, self.stats)
+            if orig_root.status == LpStatus.ITERATION_LIMIT:
+                return SolveOutcome(SolutionType.MAX_ITERATIUM, None, None, self.stats)
+            if orig_root.status != LpStatus.OPTIMAL or orig_root.primal_values is None:
+                raise SimplexException("Unrecoverable numerical error in root LP relaxation")
 
         self._relaxed_values = orig_root.primal_values.copy()
         self.stats.root_relaxed_obj = self.original_model.to_original_objective(orig_root.obj_val)
@@ -173,7 +194,15 @@ class BranchAndCutSolver:
         if p_root.status == LpStatus.UNBOUNDED:
             return SolveOutcome(SolutionType.ILLIMITATUM, self._relaxed_values, None, self.stats)
         if p_root.status != LpStatus.OPTIMAL or p_root.primal_values is None:
-            return SolveOutcome(SolutionType.MAX_ITERATIUM, self._relaxed_values, None, self.stats)
+            p_root = self._solve_model_lp_fallback(p_model, p_model.lb, p_model.ub, -math.inf)
+            if p_root.status == LpStatus.INFEASIBLE:
+                return SolveOutcome(SolutionType.VUOTUM, self._relaxed_values, None, self.stats)
+            if p_root.status == LpStatus.UNBOUNDED:
+                return SolveOutcome(SolutionType.ILLIMITATUM, self._relaxed_values, None, self.stats)
+            if p_root.status == LpStatus.ITERATION_LIMIT:
+                return SolveOutcome(SolutionType.MAX_ITERATIUM, self._relaxed_values, None, self.stats)
+            if p_root.status != LpStatus.OPTIMAL or p_root.primal_values is None:
+                raise SimplexException("Unrecoverable numerical error in presolved root LP relaxation")
 
         root_lb = p_model.copy_lb()
         root_ub = p_model.copy_ub()
@@ -196,19 +225,27 @@ class BranchAndCutSolver:
                 st = SolutionType.FEASIBLE if self.config.just_take_feasible else SolutionType.OPTIMUM
                 return SolveOutcome(st, self._relaxed_values, self._incumbent_values, self.stats)
 
-        # 4. Root Cut Loop
+        # 4. Root Cut Loop (with total root-cut cap to keep child LP basis lean)
         root_cuts: list[Cut] = []
-        if self.config.enable_cuts and p_model.num_rows > 0 and p_model.has_integer_or_binary_vars():
+        max_total_root_cuts = min(120, max(40, p_model.num_rows // 2))
+        if self.config.enable_cuts and p_root.basis is not None and p_model.num_rows > 0 and p_model.has_integer_or_binary_vars():
             root_cut_mgr = CutManager(p_model, self.config, self._conflict_graph, self._vub_map, self.stats)
             prev_obj = p_root.obj_val
             stall_count = 0
 
             for _round in range(self.config.max_cut_rounds_root):
-                if p_root.obj_val >= self._global_cutoff - 1e-9 or self.stats.lp_solves >= self.config.max_simplexes:
+                if (
+                    p_root.obj_val >= self._global_cutoff - 1e-9
+                    or self.stats.lp_solves >= self.config.max_simplexes
+                    or len(root_cuts) >= max_total_root_cuts
+                ):
                     break
                 new_cuts = root_cut_mgr.separate(root_solver, p_root.primal_values, root_lb, root_ub, True)
                 if not new_cuts:
                     break
+                remaining_cap = max_total_root_cuts - len(root_cuts)
+                if len(new_cuts) > remaining_cap:
+                    new_cuts = new_cuts[:remaining_cap]
 
                 t_lp = time.perf_counter_ns()
                 next_res = root_solver.add_cuts_and_reoptimize(new_cuts, self.config.max_lp_iterations)
@@ -290,22 +327,77 @@ class BranchAndCutSolver:
         if self.stats.lp_solves >= self.config.max_simplexes:
             return SolveOutcome(SolutionType.MAX_NUM_SIMPLEX, self._relaxed_values, self._incumbent_values, self.stats)
 
-        # 5. Build tree_model with globally valid root cuts
+        # 5. Build tree_model with globally valid root cuts + precompute shared C arrays before spawning workers
         self._tree_model = _build_tree_model_with_root_cuts(p_model, root_cuts)
+        self._prop_rows_limit = p_model.num_rows
+        self._tree_model.get_locks()
+        self._tree_model.get_csr_arrays()
+        self._prop_csc = self._tree_model.get_propagation_csc(self._prop_rows_limit, 64)
+        self._cg_csr = (
+            self._conflict_graph.to_csr_arrays()
+            if self._conflict_graph is not None
+            else (np.zeros(1, dtype=np.int32), np.empty(0, dtype=np.int32))
+        )
         self._pseudo_costs = PseudoCostTable(self._tree_model.num_vars)
 
-        tree_root_solver = DualSimplexSolver(self._tree_model, self.config)
         root_snap = (
             p_root.basis
             if (not root_cuts or (p_root.basis is not None and p_root.basis.num_rows == self._tree_model.num_rows))
             else None
         )
-        if root_snap is not None:
+
+        # 5b. Root Binary Probing: discover global fixings, common bound tightenings, and indirect conflicts
+        probe_changes = 0
+        if self.config.enable_root_probing and self._tree_model.num_vars > 0 and self._prop_rows_limit > 0:
+            probe_changes = self._run_root_binary_probing(p_root.primal_values, root_lb, root_ub)
+            if probe_changes < 0:
+                if self._incumbent_values is not None:
+                    self.stats.best_bound = self.stats.incumbent_obj
+                    st = SolutionType.FEASIBLE if self.config.just_take_feasible else SolutionType.OPTIMUM
+                    return SolveOutcome(st, self._relaxed_values, self._incumbent_values, self.stats)
+                return SolveOutcome(SolutionType.VUOTUM, self._relaxed_values, None, self.stats)
+            if self._conflict_graph is not None:
+                self._cg_csr = self._conflict_graph.to_csr_arrays()
+            if probe_changes > 0:
+                self._tree_model.lb[:] = root_lb
+                self._tree_model.ub[:] = root_ub
+
+        tree_root_solver = DualSimplexSolver(self._tree_model, self.config)
+        if probe_changes > 0:
+            t_lp = time.perf_counter_ns()
+            re_root = tree_root_solver.warm_start_solve(
+                root_snap, root_lb, root_ub, self.config.max_lp_iterations, False
+            )
+            self.stats.lp_time_nanos += time.perf_counter_ns() - t_lp
+            self.stats.lp_solves += 1
+            self.stats.simplex_iterations += re_root.iterations
+            if re_root.status == LpStatus.INFEASIBLE:
+                if self._incumbent_values is not None:
+                    self.stats.best_bound = self.stats.incumbent_obj
+                    st = SolutionType.FEASIBLE if self.config.just_take_feasible else SolutionType.OPTIMUM
+                    return SolveOutcome(st, self._relaxed_values, self._incumbent_values, self.stats)
+                return SolveOutcome(SolutionType.VUOTUM, self._relaxed_values, None, self.stats)
+            if re_root.status == LpStatus.OPTIMAL and re_root.primal_values is not None:
+                p_root = re_root
+                root_snap = re_root.basis
+                if p_root.obj_val >= self._global_cutoff - 1e-9:
+                    self.stats.best_bound = self.stats.incumbent_obj
+                    st = SolutionType.FEASIBLE if self.config.just_take_feasible else SolutionType.OPTIMUM
+                    return SolveOutcome(st, self._relaxed_values, self._incumbent_values, self.stats)
+                re_orig = self._post_map.unmap_solution(p_root.primal_values)
+                if self.original_model.verify_feasibility(re_orig, self.config) and self._try_update_incumbent(
+                    re_orig, from_heuristic=False
+                ):
+                    if p_root.obj_val >= self._global_cutoff - 1e-9:
+                        self.stats.best_bound = self.stats.incumbent_obj
+                        st = SolutionType.FEASIBLE if self.config.just_take_feasible else SolutionType.OPTIMUM
+                        return SolveOutcome(st, self._relaxed_values, self._incumbent_values, self.stats)
+        elif root_snap is not None:
             tree_root_solver.warm_start_solve(root_snap, root_lb, root_ub, self.config.max_lp_iterations, False)
 
         root_dec = select_branch(
             self._tree_model,
-            tree_root_solver,
+            tree_root_solver if root_snap is not None else None,
             self._pseudo_costs,
             p_root.primal_values,
             root_lb,
@@ -334,9 +426,16 @@ class BranchAndCutSolver:
             return SolveOutcome(SolutionType.VUOTUM, self._relaxed_values, None, self.stats)
 
         if root_dec.action == BranchAction.RESOLVE_TIGHTENED:
-            self._queue.push(SearchNode(root_lb, root_ub, root_snap, p_root.obj_val, p_root.obj_val, 0, -1, False, 0.0))
+            b_root = (
+                BoundDelta(None, root_dec.var_idx, root_dec.down_bound, root_dec.up_bound)
+                if root_dec.var_idx >= 0
+                else None
+            )
+            self._queue.push(SearchNode(b_root, root_snap, p_root.obj_val, p_root.obj_val, 0, -1, False, 0.0))
         else:
-            c1, c2 = self._build_children(root_dec, root_lb, root_ub, root_snap, p_root.obj_val, 0)
+            c1, c2 = self._build_children(
+                root_dec, None, root_lb, root_ub, root_snap, root_snap, p_root.obj_val, 0
+            )
             if c1 is not None:
                 self._queue.push(c1)
             if c2 is not None:
@@ -354,6 +453,20 @@ class BranchAndCutSolver:
 
         if self._hit_max_simplex:
             return SolveOutcome(SolutionType.MAX_NUM_SIMPLEX, self._relaxed_values, self._incumbent_values, self.stats)
+        unresolved_bnd = self._min_unresolved_bound
+        if unresolved_bnd < math.inf:
+            pruned_by_incumbent = (self._incumbent_values is not None) and (
+                unresolved_bnd >= self._global_cutoff - 1e-9
+            )
+            if not pruned_by_incumbent:
+                if self.config.just_take_feasible and self._incumbent_values is not None:
+                    return SolveOutcome(
+                        SolutionType.FEASIBLE, self._relaxed_values, self._incumbent_values, self.stats
+                    )
+                raise SimplexException(
+                    f"Unrecoverable numerical error in Branch-and-Cut LP relaxation "
+                    f"(unresolved_bound={unresolved_bnd}, cutoff={self._global_cutoff})"
+                )
         if self._incumbent_values is not None:
             self.stats.best_bound = self.stats.incumbent_obj
             st = SolutionType.FEASIBLE if self.config.just_take_feasible else SolutionType.OPTIMUM
@@ -364,10 +477,169 @@ class BranchAndCutSolver:
         assert self._queue is not None
         try:
             self._run_worker_loop()
+        except MemoryError:
+            self._worker_error = True
+            self._queue.clear_on_abort()
+            raise
         except Exception:
             self._worker_error = True
             self._queue.request_stop()
             raise
+
+    def _make_propagator(self) -> NodePropagator | None:
+        if self._tree_model is None or self._prop_csc is None or self._cg_csr is None:
+            return None
+        if self._tree_model.num_vars <= 0 or self._prop_rows_limit <= 0:
+            return None
+        row_ptr, col_idx, vals = self._tree_model.get_csr_arrays()
+        csc_ptr, csc_rows = self._prop_csc
+        cg_ptr, cg_adj = self._cg_csr
+        return NodePropagator(
+            self._tree_model.num_vars,
+            self._tree_model.num_rows,
+            self._prop_rows_limit,
+            self._tree_model.var_type,
+            self._tree_model.is_semicont_u8,
+            row_ptr,
+            col_idx,
+            vals,
+            self._tree_model.row_lhs,
+            self._tree_model.row_rhs,
+            csc_ptr,
+            csc_rows,
+            cg_ptr,
+            cg_adj,
+        )
+
+    def _run_root_binary_probing(
+        self, x_root: np.ndarray, root_lb: np.ndarray, root_ub: np.ndarray
+    ) -> int:
+        """Probe up to 80 unfixed binary variables at the root via C nogil NodePropagator.
+        Returns -1 on global infeasibility, or the number of global bound tightenings found.
+        """
+        assert self._tree_model is not None and self._prop_csc is not None
+        prop = self._make_propagator()
+        if prop is None:
+            return 0
+        n = self._tree_model.num_vars
+        vtype = self._tree_model.var_type
+        semi = self._tree_model.is_semicont
+        csc_ptr = self._prop_csc[0]
+
+        # Rank unfixed binary candidates: fractional variables closest to 0.5 first, then highest constraint degree
+        cands: list[tuple[int, float, int]] = []
+        for j in range(n):
+            if vtype[j] != VAR_BINARY or semi[j]:
+                continue
+            if root_ub[j] - root_lb[j] <= 0.5 or root_lb[j] < -1e-9 or root_ub[j] > 1.0 + 1e-9:
+                continue
+            deg = int(csc_ptr[j + 1] - csc_ptr[j])
+            if deg == 0:
+                continue
+            xv = float(x_root[j])
+            if 0.02 < xv < 0.98:
+                cands.append((0, abs(xv - 0.5), j))
+            else:
+                cands.append((1, -float(deg), j))
+
+        if not cands:
+            return 0
+        cands.sort()
+        max_probes = min(80, len(cands))
+        lb0 = np.empty(n, dtype=np.float64)
+        ub0 = np.empty(n, dtype=np.float64)
+        lb1 = np.empty(n, dtype=np.float64)
+        ub1 = np.empty(n, dtype=np.float64)
+        bin_mask = (vtype == VAR_BINARY) & (~semi)
+        non_semi_mask = ~semi
+        changes = 0
+
+        for idx in range(max_probes):
+            j = cands[idx][2]
+            if root_ub[j] - root_lb[j] <= 0.5:
+                continue
+
+            np.copyto(lb0, root_lb)
+            np.copyto(ub0, root_ub)
+            ub0[j] = 0.0
+            ok0, _ = prop.propagate_single(j, lb0, ub0, None)
+
+            np.copyto(lb1, root_lb)
+            np.copyto(ub1, root_ub)
+            lb1[j] = 1.0
+            ok1, _ = prop.propagate_single(j, lb1, ub1, None)
+
+            if not ok0 and not ok1:
+                return -1
+            if not ok0:
+                root_lb[j] = 1.0
+                changes += 1
+                ok_g, _ = prop.propagate_single(j, root_lb, root_ub, None)
+                if not ok_g:
+                    return -1
+                continue
+            if not ok1:
+                root_ub[j] = 0.0
+                changes += 1
+                ok_g, _ = prop.propagate_single(j, root_lb, root_ub, None)
+                if not ok_g:
+                    return -1
+                continue
+
+            # Both branches survived: extract common bound tightenings (vectorized in C/NumPy)
+            common_lb = np.minimum(lb0, lb1)
+            tight_lb = np.flatnonzero((common_lb > root_lb + 1e-6) & non_semi_mask)
+            for k_np in tight_lb:
+                k = int(k_np)
+                if k != j:
+                    val = float(common_lb[k])
+                    if vtype[k] != VAR_CONTINUOUS:
+                        val = math.ceil(val - 1e-6)
+                    if val > root_ub[k] + 1e-5:
+                        return -1
+                    if val > root_lb[k] + 1e-6:
+                        root_lb[k] = min(val, float(root_ub[k]))
+                        changes += 1
+
+            common_ub = np.maximum(ub0, ub1)
+            tight_ub = np.flatnonzero((common_ub < root_ub - 1e-6) & non_semi_mask)
+            for k_np in tight_ub:
+                k = int(k_np)
+                if k != j:
+                    val = float(common_ub[k])
+                    if vtype[k] != VAR_CONTINUOUS:
+                        val = math.floor(val + 1e-6)
+                    if val < root_lb[k] - 1e-5:
+                        return -1
+                    if val < root_ub[k] - 1e-6:
+                        root_ub[k] = max(val, float(root_lb[k]))
+                        changes += 1
+
+            # Extract indirect binary conflict edges into ConflictGraph
+            if self._conflict_graph is not None:
+                unfixed_bin = bin_mask & ((root_ub - root_lb) > 0.5)
+                # x_j = 0 implies x_k = 0 => conflict(2*j+1, 2*k)
+                for k_np in np.flatnonzero(unfixed_bin & (ub0 <= 1e-6)):
+                    k = int(k_np)
+                    if k != j:
+                        self._conflict_graph.add_conflict(2 * j + 1, 2 * k)
+                # x_j = 0 implies x_k = 1 => conflict(2*j+1, 2*k+1)
+                for k_np in np.flatnonzero(unfixed_bin & (lb0 >= 1.0 - 1e-6)):
+                    k = int(k_np)
+                    if k != j:
+                        self._conflict_graph.add_conflict(2 * j + 1, 2 * k + 1)
+                # x_j = 1 implies x_k = 0 => conflict(2*j, 2*k)
+                for k_np in np.flatnonzero(unfixed_bin & (ub1 <= 1e-6)):
+                    k = int(k_np)
+                    if k != j:
+                        self._conflict_graph.add_conflict(2 * j, 2 * k)
+                # x_j = 1 implies x_k = 1 => conflict(2*j, 2*k+1)
+                for k_np in np.flatnonzero(unfixed_bin & (lb1 >= 1.0 - 1e-6)):
+                    k = int(k_np)
+                    if k != j:
+                        self._conflict_graph.add_conflict(2 * j, 2 * k + 1)
+
+        return changes
 
     def _run_worker_loop(self) -> None:
         assert (
@@ -376,13 +648,19 @@ class BranchAndCutSolver:
             and self._pseudo_costs is not None
             and self._post_map is not None
         )
+        n = self._tree_model.num_vars
         solver = DualSimplexSolver(self._tree_model, self.config)
+        propagator = self._make_propagator()
         cut_mgr = (
             CutManager(self._tree_model, self.config, self._conflict_graph, self._vub_map, self.stats)
             if (self.config.enable_cuts and self._tree_model.num_rows > 0 and self._tree_model.has_integer_or_binary_vars())
             else None
         )
         base_tree_rows = solver.base_num_rows
+        work_lb = np.empty(n, dtype=np.float64)
+        work_ub = np.empty(n, dtype=np.float64)
+        local_dfs_stack: deque[SearchNode] = deque()
+        local_nodes = 0
 
         while not self._queue.is_stop_requested:
             current = self._queue.pop_or_wait()
@@ -392,14 +670,36 @@ class BranchAndCutSolver:
                 plunge_depth = 0
                 hot_lu_available = False
 
-                while current is not None and not self._queue.is_stop_requested:
+                while (current is not None or local_dfs_stack) and not self._queue.is_stop_requested:
+                    if current is None:
+                        current = local_dfs_stack.pop()
+                        hot_lu_available = False
+
                     if self.stats.lp_solves >= self.config.max_simplexes:
                         self._hit_max_simplex = True
                         self._queue.request_stop()
+                        local_dfs_stack.clear()
                         break
                     if current.parent_bound >= self._global_cutoff - 1e-9:
                         self.stats.nodes_pruned_by_bound += 1
-                        break
+                        current = None
+                        continue
+
+                    # Materialize node bounds from compact BoundDelta chain into reusable worker buffers
+                    current_bounds = current.bounds
+                    materialize_bounds_fast(
+                        current_bounds, self._tree_model.lb, self._tree_model.ub, work_lb, work_ub, n
+                    )
+
+                    # Pre-LP local domain propagation (FBBT/VUB + ConflictGraph) in C nogil
+                    if current_bounds is not None and propagator is not None:
+                        prop_ok, current_bounds = propagator.propagate_single(
+                            current_bounds.var_idx, work_lb, work_ub, current_bounds
+                        )
+                        if not prop_ok:
+                            self.stats.nodes_pruned_by_infeasibility += 1
+                            current = None
+                            continue
 
                     if solver.num_rows > base_tree_rows:
                         solver.truncate_cuts(base_tree_rows)
@@ -407,18 +707,40 @@ class BranchAndCutSolver:
 
                     t_lp = time.perf_counter_ns()
                     res = solver.warm_start_solve(
-                        current.basis, current.lb, current.ub, self.config.max_lp_iterations, hot_lu_available
+                        current.basis, work_lb, work_ub, self.config.max_lp_iterations, hot_lu_available
                     )
                     self.stats.lp_time_nanos += time.perf_counter_ns() - t_lp
                     self.stats.lp_solves += 1
                     self.stats.simplex_iterations += res.iterations
                     self.stats.nodes_explored += 1
+                    local_nodes += 1
+
+                    # Retry once from a clean all-logical basis if warm-start hit numerical trouble
+                    if (
+                        res.status != LpStatus.OPTIMAL
+                        and res.status != LpStatus.INFEASIBLE
+                        and (current.basis is not None or hot_lu_available)
+                    ):
+                        t_lp = time.perf_counter_ns()
+                        res = solver.warm_start_solve(None, work_lb, work_ub, self.config.max_lp_iterations, False)
+                        self.stats.lp_time_nanos += time.perf_counter_ns() - t_lp
+                        self.stats.lp_solves += 1
+                        self.stats.simplex_iterations += res.iterations
+                        hot_lu_available = False
+
+                    # If still non-optimal, recover via LpSolver (Ruiz scaling + zero-cost feasibility check)
+                    if res.status != LpStatus.OPTIMAL and res.status != LpStatus.INFEASIBLE:
+                        res = self._recover_with_feasibility_check(work_lb, work_ub, current.parent_bound)
+                        hot_lu_available = False
 
                     if res.status == LpStatus.INFEASIBLE:
                         self.stats.nodes_pruned_by_infeasibility += 1
-                        break
+                        current = None
+                        continue
                     if res.status != LpStatus.OPTIMAL or res.primal_values is None:
-                        break
+                        self._record_unresolved_node(current.parent_bound)
+                        current = None
+                        continue
 
                     if current.branch_var >= 0:
                         deg = res.obj_val - current.parent_bound
@@ -426,11 +748,17 @@ class BranchAndCutSolver:
 
                     if res.obj_val >= self._global_cutoff - 1e-9:
                         self.stats.nodes_pruned_by_bound += 1
-                        break
+                        current = None
+                        continue
 
                     # Shallow-depth tree cuts
-                    if cut_mgr is not None and current.depth <= self.config.max_cut_depth_tree and self.config.max_cut_rounds_tree > 0:
-                        node_cuts = cut_mgr.separate(solver, res.primal_values, current.lb, current.ub, False)
+                    if (
+                        cut_mgr is not None
+                        and res.basis is not None
+                        and current.depth <= self.config.max_cut_depth_tree
+                        and self.config.max_cut_rounds_tree > 0
+                    ):
+                        node_cuts = cut_mgr.separate(solver, res.primal_values, work_lb, work_ub, False)
                         if node_cuts:
                             t_lp = time.perf_counter_ns()
                             cut_res = solver.add_cuts_and_reoptimize(node_cuts, self.config.max_lp_iterations)
@@ -440,12 +768,14 @@ class BranchAndCutSolver:
 
                             if cut_res.status == LpStatus.INFEASIBLE:
                                 self.stats.nodes_pruned_by_infeasibility += 1
-                                break
+                                current = None
+                                continue
                             if cut_res.status == LpStatus.OPTIMAL and cut_res.primal_values is not None:
                                 res = cut_res
                                 if res.obj_val >= self._global_cutoff - 1e-9:
                                     self.stats.nodes_pruned_by_bound += 1
-                                    break
+                                    current = None
+                                    continue
 
                     # Fast C-level discrete feasibility check before unmapping & verifying all original rows
                     orig_cand = None
@@ -454,7 +784,7 @@ class BranchAndCutSolver:
                         self._tree_model.var_type,
                         self._tree_model.is_semicont_u8,
                         self._tree_model.semi_lower,
-                        self._tree_model.num_vars,
+                        n,
                         self.config.primal_tol,
                         self.config.int_tol,
                     ):
@@ -462,30 +792,96 @@ class BranchAndCutSolver:
                         if self.original_model.verify_feasibility(orig_cand, self.config) and self._try_update_incumbent(
                             orig_cand, from_heuristic=False
                         ):
-                            break
+                            current = None
+                            continue
 
+                    # Throttled rounding heuristic
                     if self.config.enable_heuristics:
-                        r_cand = try_rounding(
-                            self._tree_model,
-                            self.original_model,
-                            self._post_map,
-                            res.primal_values,
-                            current.lb,
-                            current.ub,
-                            self.config,
+                        has_inc = self._incumbent_values is not None
+                        run_round = (
+                            (not has_inc and (current.depth <= 12 or (local_nodes & 3) == 0))
+                            or (has_inc and (current.depth <= 6 or (local_nodes & 7) == 0))
                         )
-                        if r_cand is not None:
-                            self._try_update_incumbent(r_cand, from_heuristic=True)
+                        if run_round:
+                            r_cand = try_rounding(
+                                self._tree_model,
+                                self.original_model,
+                                self._post_map,
+                                res.primal_values,
+                                work_lb,
+                                work_ub,
+                                self.config,
+                            )
+                            if r_cand is not None:
+                                self._try_update_incumbent(r_cand, from_heuristic=True)
+                                if res.obj_val >= self._global_cutoff - 1e-9 or self._queue.is_stop_requested:
+                                    current = None
+                                    continue
+
+                        # Periodic non-blocking RINS primal heuristic with exponential backoff
+                        if (
+                            self.config.enable_rins
+                            and self._incumbent_values is not None
+                            and self.stats.nodes_explored >= self._next_rins_node
+                            and self._rins_lock.acquire(blocking=False)
+                        ):
+                            try:
+                                if self.stats.nodes_explored >= self._next_rins_node:
+                                    self._next_rins_node = max(
+                                        self.stats.nodes_explored + 250, self._next_rins_node * 4
+                                    )
+                                    inc_snap = self._incumbent_values
+                                    rins_cand = try_rins(
+                                        self._tree_model,
+                                        self.original_model,
+                                        self._post_map,
+                                        res.primal_values,
+                                        inc_snap,
+                                        self.config,
+                                    )
+                                    if rins_cand is not None:
+                                        self._try_update_incumbent(rins_cand, from_heuristic=True)
+                            finally:
+                                self._rins_lock.release()
                             if res.obj_val >= self._global_cutoff - 1e-9 or self._queue.is_stop_requested:
-                                break
+                                current = None
+                                continue
+
+                    # Post-LP Reduced-Cost Fixing + follow-up propagation in C nogil (with lp_violated guard)
+                    if (
+                        propagator is not None
+                        and self._incumbent_values is not None
+                        and res.basis is not None
+                        and res.reduced_costs is not None
+                    ):
+                        rc_ok, lp_violated, current_bounds = propagator.apply_rc_fixing_and_propagate(
+                            res.obj_val,
+                            self._global_cutoff,
+                            res.reduced_costs,
+                            res.basis.var_status,
+                            res.primal_values,
+                            work_lb,
+                            work_ub,
+                            current_bounds,
+                        )
+                        if not rc_ok:
+                            self.stats.nodes_pruned_by_infeasibility += 1
+                            current = None
+                            continue
+                        if lp_violated:
+                            current = SearchNode(
+                                current_bounds, res.basis, res.obj_val, res.obj_val, current.depth, -1, False, 0.0
+                            )
+                            hot_lu_available = res.basis is not None and solver.num_rows == base_tree_rows
+                            continue
 
                     dec = select_branch(
                         self._tree_model,
-                        solver,
+                        solver if res.basis is not None else None,
                         self._pseudo_costs,
                         res.primal_values,
-                        current.lb,
-                        current.ub,
+                        work_lb,
+                        work_ub,
                         res.obj_val,
                         self._global_cutoff,
                         current.depth,
@@ -496,41 +892,67 @@ class BranchAndCutSolver:
                     if dec is None:
                         if orig_cand is None:
                             orig_cand = self._post_map.unmap_solution(res.primal_values)
-                        if self.original_model.verify_feasibility(orig_cand, self.config):
-                            self._try_update_incumbent(orig_cand, from_heuristic=False)
-                        break
+                        if not (
+                            self.original_model.verify_feasibility(orig_cand, self.config)
+                            and self._try_update_incumbent(orig_cand, from_heuristic=False)
+                        ):
+                            self._try_polish_and_update_incumbent(orig_cand)
+                        current = None
+                        continue
                     if dec.action == BranchAction.PRUNE_NODE:
                         self.stats.nodes_pruned_by_bound += 1
-                        break
+                        current = None
+                        continue
                     if dec.action == BranchAction.RESOLVE_TIGHTENED:
+                        if dec.var_idx >= 0:
+                            current_bounds = BoundDelta(
+                                current_bounds, dec.var_idx, dec.down_bound, dec.up_bound
+                            )
                         current = SearchNode(
-                            current.lb, current.ub, res.basis, res.obj_val, res.obj_val, current.depth, -1, False, 0.0
+                            current_bounds, res.basis, res.obj_val, res.obj_val, current.depth, -1, False, 0.0
                         )
-                        hot_lu_available = True
+                        hot_lu_available = res.basis is not None and solver.num_rows == base_tree_rows
                         continue
 
+                    sec_snap = None if self._queue.should_drop_basis() else res.basis
                     primary_child, secondary_child = self._build_children(
-                        dec, current.lb, current.ub, res.basis, res.obj_val, current.depth
+                        dec, current_bounds, work_lb, work_ub, res.basis, sec_snap, res.obj_val, current.depth
                     )
-                    if secondary_child is not None:
-                        self._queue.push(secondary_child)
-                    if primary_child is not None and plunge_depth < self.config.max_plunge_depth:
-                        current = primary_child
-                        plunge_depth += 1
-                        hot_lu_available = solver.num_rows == base_tree_rows
-                    else:
+                    if self._queue.is_memory_saving_mode():
+                        if secondary_child is not None:
+                            local_dfs_stack.append(secondary_child)
                         if primary_child is not None:
-                            self._queue.push(primary_child)
-                        current = None
+                            current = primary_child
+                            plunge_depth += 1
+                            hot_lu_available = res.basis is not None and solver.num_rows == base_tree_rows
+                        else:
+                            current = None
+                        # Work-sharing: donate oldest (shallowest) local node if global queue runs low
+                        if len(local_dfs_stack) > 4 and self._queue.get_live_nodes() < 4096:
+                            self._queue.push(local_dfs_stack.popleft())
+                    else:
+                        if secondary_child is not None:
+                            self._queue.push(secondary_child)
+                        if primary_child is not None and plunge_depth < self.config.max_plunge_depth:
+                            current = primary_child
+                            plunge_depth += 1
+                            hot_lu_available = res.basis is not None and solver.num_rows == base_tree_rows
+                        else:
+                            if primary_child is not None:
+                                self._queue.push(primary_child)
+                            current = None
             finally:
+                local_dfs_stack.clear()
                 self._queue.mark_worker_finished()
 
     def _build_children(
         self,
         dec: BranchDecision,
+        parent_bounds: BoundDelta | None,
         lb: np.ndarray,
         ub: np.ndarray,
-        snap: BasisSnapshot | None,
+        primary_snap: BasisSnapshot | None,
+        secondary_snap: BasisSnapshot | None,
         parent_obj: float,
         depth: int,
     ) -> tuple[SearchNode | None, SearchNode | None]:
@@ -542,62 +964,149 @@ class BranchAndCutSolver:
             v = dec.var_val
             f_down = v - dec.down_bound
             f_up = dec.up_bound - v
+            down_snap = secondary_snap if dec.prefer_up_first else primary_snap
+            up_snap = primary_snap if dec.prefer_up_first else secondary_snap
 
             if lb[j] <= dec.down_bound + self.config.primal_tol:
-                d_lb = lb.copy()
-                d_ub = ub.copy()
-                d_ub[j] = dec.down_bound
-                c1 = SearchNode(d_lb, d_ub, snap, parent_obj, dec.down_estimate, depth + 1, j, False, f_down)
+                d_b = BoundDelta(parent_bounds, j, float(lb[j]), dec.down_bound)
+                c1 = SearchNode(d_b, down_snap, parent_obj, dec.down_estimate, depth + 1, j, False, f_down)
             if ub[j] >= dec.up_bound - self.config.primal_tol:
-                u_lb = lb.copy()
-                u_ub = ub.copy()
-                u_lb[j] = dec.up_bound
-                c2 = SearchNode(u_lb, u_ub, snap, parent_obj, dec.up_estimate, depth + 1, j, True, f_up)
+                u_b = BoundDelta(parent_bounds, j, dec.up_bound, float(ub[j]))
+                c2 = SearchNode(u_b, up_snap, parent_obj, dec.up_estimate, depth + 1, j, True, f_up)
             return (c2, c1) if dec.prefer_up_first else (c1, c2)
 
         if dec.action == BranchAction.BRANCH_SEMICONT:
             j = dec.var_idx
             if lb[j] <= self.config.primal_tol and ub[j] >= -self.config.primal_tol:
-                z_lb = lb.copy()
-                z_ub = ub.copy()
-                z_lb[j] = 0.0
-                z_ub[j] = 0.0
-                c1 = SearchNode(z_lb, z_ub, snap, parent_obj, parent_obj, depth + 1, -1, False, 0.0)
+                z_b = BoundDelta(parent_bounds, j, 0.0, 0.0)
+                c1 = SearchNode(z_b, primary_snap, parent_obj, parent_obj, depth + 1, -1, False, 0.0)
             if ub[j] >= dec.up_bound - self.config.primal_tol:
-                i_lb = lb.copy()
-                i_ub = ub.copy()
-                i_lb[j] = max(float(i_lb[j]), dec.up_bound)
-                c2 = SearchNode(i_lb, i_ub, snap, parent_obj, parent_obj, depth + 1, -1, False, 0.0)
+                i_b = BoundDelta(parent_bounds, j, max(float(lb[j]), dec.up_bound), float(ub[j]))
+                c2 = SearchNode(i_b, secondary_snap, parent_obj, parent_obj, depth + 1, -1, False, 0.0)
             return c1, c2
 
         if dec.action == BranchAction.BRANCH_SOS:
             if dec.sos_left_fix_zero is not None:
-                l_lb = lb.copy()
-                l_ub = ub.copy()
+                l_b = parent_bounds
                 ok = True
                 for idx in dec.sos_left_fix_zero:
-                    if l_lb[idx] > self.config.primal_tol or l_ub[idx] < -self.config.primal_tol:
+                    if lb[idx] > self.config.primal_tol or ub[idx] < -self.config.primal_tol:
                         ok = False
                         break
-                    l_lb[idx] = 0.0
-                    l_ub[idx] = 0.0
+                    l_b = BoundDelta(l_b, idx, 0.0, 0.0)
                 if ok:
-                    c1 = SearchNode(l_lb, l_ub, snap, parent_obj, parent_obj, depth + 1, -1, False, 0.0)
+                    c1 = SearchNode(l_b, primary_snap, parent_obj, parent_obj, depth + 1, -1, False, 0.0)
             if dec.sos_right_fix_zero is not None:
-                r_lb = lb.copy()
-                r_ub = ub.copy()
+                r_b = parent_bounds
                 ok = True
                 for idx in dec.sos_right_fix_zero:
-                    if r_lb[idx] > self.config.primal_tol or r_ub[idx] < -self.config.primal_tol:
+                    if lb[idx] > self.config.primal_tol or ub[idx] < -self.config.primal_tol:
                         ok = False
                         break
-                    r_lb[idx] = 0.0
-                    r_ub[idx] = 0.0
+                    r_b = BoundDelta(r_b, idx, 0.0, 0.0)
                 if ok:
-                    c2 = SearchNode(r_lb, r_ub, snap, parent_obj, parent_obj, depth + 1, -1, False, 0.0)
+                    c2 = SearchNode(r_b, secondary_snap, parent_obj, parent_obj, depth + 1, -1, False, 0.0)
             return c1, c2
 
         return None, None
+
+    def _solve_model_lp_fallback(
+        self,
+        base_model: MipModel,
+        lb: np.ndarray,
+        ub: np.ndarray,
+        parent_bound: float,
+    ) -> LpResult:
+        """Solve continuous LP relaxation via LpSolver (continuous presolve + Ruiz scaling + zero-cost fallback)."""
+        n = base_model.num_vars
+        all_cont = np.zeros(n, dtype=np.int8)
+        no_semi = np.zeros(n, dtype=np.bool_)
+        zero_arr = np.zeros(n, dtype=np.float64)
+        local_cont_model = MipModel(
+            num_vars=n,
+            num_rows=base_model.num_rows,
+            maximize=base_model.maximize,
+            obj=base_model.obj,
+            obj_offset=base_model.obj_offset,
+            lb=lb.copy(),
+            ub=ub.copy(),
+            var_type=all_cont,
+            is_semicont=no_semi,
+            semi_lower=zero_arr,
+            semi_upper=zero_arr,
+            var_names=base_model.var_names,
+            row_col_idx=base_model.row_col_idx,
+            row_val=base_model.row_val,
+            row_lhs=base_model.row_lhs,
+            row_rhs=base_model.row_rhs,
+            sos_constraints=(),
+        )
+
+        t_lp = time.perf_counter_ns()
+        out = LpSolver(local_cont_model, self.config).solve()
+        self.stats.lp_time_nanos += time.perf_counter_ns() - t_lp
+        self.stats.lp_solves += 1
+        self.stats.simplex_iterations += out.iterations
+
+        if out.status == SolutionType.VUOTUM and not math.isinf(out.max_error):
+            return LpResult(LpStatus.INFEASIBLE, math.inf, None, None, out.iterations)
+        if out.status == SolutionType.ILLIMITATUM:
+            return LpResult(LpStatus.UNBOUNDED, -math.inf, None, None, out.iterations)
+        if out.status == SolutionType.MAX_ITERATIUM:
+            return LpResult(LpStatus.ITERATION_LIMIT, math.nan, None, None, out.iterations)
+        if (
+            out.status in (SolutionType.OPTIMUM, SolutionType.FEASIBLE)
+            and out.solution_values is not None
+            and not math.isinf(out.max_error)
+        ):
+            orig_sense_obj = local_cont_model.evaluate_original_objective(out.solution_values)
+            internal_obj = local_cont_model.to_internal_objective(orig_sense_obj)
+            valid_bound = max(parent_bound, internal_obj - 1e-7 * (1.0 + abs(internal_obj)))
+            return LpResult(LpStatus.OPTIMAL, valid_bound, out.solution_values, None, out.iterations)
+
+        # Fallback 2: pure primal feasibility check with zero objective (c = 0, no Dual Phase 1)
+        t_lp = time.perf_counter_ns()
+        feas_cfg = replace(self.config, just_take_feasible=True)
+        feas_out = LpSolver(local_cont_model, feas_cfg).solve()
+        self.stats.lp_time_nanos += time.perf_counter_ns() - t_lp
+        self.stats.lp_solves += 1
+        self.stats.simplex_iterations += feas_out.iterations
+
+        total_iters = out.iterations + feas_out.iterations
+        if feas_out.status == SolutionType.VUOTUM and not math.isinf(feas_out.max_error):
+            return LpResult(LpStatus.INFEASIBLE, math.inf, None, None, total_iters)
+        if (
+            parent_bound > -math.inf
+            and feas_out.status in (SolutionType.FEASIBLE, SolutionType.OPTIMUM)
+            and feas_out.solution_values is not None
+            and not math.isinf(feas_out.max_error)
+        ):
+            return LpResult(LpStatus.OPTIMAL, parent_bound, feas_out.solution_values, None, total_iters)
+        return LpResult(LpStatus.NUMERICAL_ERROR, math.nan, None, None, total_iters)
+
+    def _recover_with_feasibility_check(
+        self, lb: np.ndarray, ub: np.ndarray, parent_bound: float
+    ) -> LpResult:
+        assert self._tree_model is not None
+        return self._solve_model_lp_fallback(self._tree_model, lb, ub, parent_bound)
+
+    def _record_unresolved_node(self, parent_bound: float) -> None:
+        with self._unresolved_lock:
+            if parent_bound < self._min_unresolved_bound:
+                self._min_unresolved_bound = parent_bound
+
+    def _try_polish_and_update_incumbent(self, orig_x: np.ndarray | None) -> bool:
+        if orig_x is None:
+            return False
+        for j in range(self.original_model.num_vars):
+            if self.original_model.var_type[j] != VAR_CONTINUOUS:
+                if abs(float(orig_x[j]) - round(float(orig_x[j]))) > 1e-3:
+                    return False
+        with self._incumbent_lock:
+            candidate = self._polish_fixed_integer_solution(orig_x)
+        if candidate is None:
+            return False
+        return self._try_update_incumbent(candidate, from_heuristic=False)
 
     def _try_update_incumbent(self, orig_x: np.ndarray, from_heuristic: bool) -> bool:
         with self._incumbent_lock:

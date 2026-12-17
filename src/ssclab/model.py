@@ -441,6 +441,7 @@ class MipModel:
         self.is_semicont_u8: np.ndarray = np.ascontiguousarray(self.is_semicont, dtype=np.bool_).view(np.uint8)
         self._csr_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
         self._locks_cache: tuple[np.ndarray, np.ndarray] | None = None
+        self._prop_csc_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
 
     def get_csr_arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return cached flat contiguous CSR arrays (row_ptr, col_idx, val)."""
@@ -480,6 +481,48 @@ class MipModel:
             )
         return self._locks_cache
 
+    def get_propagation_csc(
+        self, max_rows_to_index: int, max_row_len: int = 64
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return cached sparse column-to-row index (col_ptr, col_rows) for rows 0..limit-1 with 2 <= nnz <= max_row_len."""
+        limit = min(self.num_rows, int(max_rows_to_index))
+        max_len = int(max_row_len)
+        key = (limit, max_len)
+        cached = self._prop_csc_cache.get(key)
+        if cached is not None:
+            return cached
+
+        n = self.num_vars
+        counts = np.zeros(n, dtype=np.int32)
+        for r in range(limit):
+            cols = self.row_col_idx[r]
+            k = len(cols)
+            if 2 <= k <= max_len:
+                for c in cols:
+                    counts[int(c)] += 1
+
+        col_ptr = np.empty(n + 1, dtype=np.int32)
+        col_ptr[0] = 0
+        if n > 0:
+            np.cumsum(counts, out=col_ptr[1:])
+        total = int(col_ptr[n])
+        col_rows = np.empty(total, dtype=np.int32)
+        if total > 0:
+            cursor = col_ptr[:-1].copy()
+            for r in range(limit):
+                cols = self.row_col_idx[r]
+                k = len(cols)
+                if 2 <= k <= max_len:
+                    for c in cols:
+                        ci = int(c)
+                        pos = int(cursor[ci])
+                        col_rows[pos] = r
+                        cursor[ci] = pos + 1
+
+        res = (col_ptr, col_rows)
+        self._prop_csc_cache[key] = res
+        return res
+
     def evaluate_original_objective(self, x: np.ndarray) -> float:
         val = self.obj_offset + float(np.dot(self.obj, x[: self.num_vars]))
         return -val if self.maximize else val
@@ -500,13 +543,56 @@ class MipModel:
     def has_pure_integer_objective(self) -> bool:
         if abs(self.obj_offset - round(self.obj_offset)) > 1e-12:
             return False
+
+        # Fast check: are all nonzero objective variables integer/binary with integer coefficients?
+        need_implied = False
         for j in range(self.num_vars):
             cj = float(self.obj[j])
             if abs(cj) > 1e-12:
-                if self.var_type[j] == VAR_CONTINUOUS:
-                    return False
                 if abs(cj - round(cj)) > 1e-12:
                     return False
+                if self.var_type[j] == VAR_CONTINUOUS:
+                    need_implied = True
+        if not need_implied:
+            return True
+
+        # Detect implied-integer continuous variables via equality rows with integer coefficients and integer RHS
+        is_int_like = self.var_type != VAR_CONTINUOUS
+        for _pass in range(2):
+            changed = False
+            for i in range(self.num_rows):
+                lhs = float(self.row_lhs[i])
+                rhs = float(self.row_rhs[i])
+                if math.isinf(lhs) or math.isinf(rhs) or abs(rhs - lhs) > 1e-12:
+                    continue
+                if abs(rhs - round(rhs)) > 1e-12:
+                    continue
+                cols = self.row_col_idx[i]
+                vals = self.row_val[i]
+                cont_col = -1
+                cont_coeff = 0.0
+                valid = True
+                for k in range(len(cols)):
+                    a = float(vals[k])
+                    if abs(a - round(a)) > 1e-12:
+                        valid = False
+                        break
+                    c = int(cols[k])
+                    if not is_int_like[c]:
+                        if cont_col != -1 or self.is_semicont[c]:
+                            valid = False
+                            break
+                        cont_col = c
+                        cont_coeff = a
+                if valid and cont_col != -1 and abs(abs(cont_coeff) - 1.0) <= 1e-12:
+                    is_int_like[cont_col] = True
+                    changed = True
+            if not changed:
+                break
+
+        for j in range(self.num_vars):
+            if abs(float(self.obj[j])) > 1e-12 and not is_int_like[j]:
+                return False
         return True
 
     def snap_integers(self, x: np.ndarray) -> None:

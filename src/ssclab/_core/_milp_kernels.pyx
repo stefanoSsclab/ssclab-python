@@ -7,8 +7,10 @@
 - Fixed-integer polishing bound construction
 """
 
-from libc.math cimport fabs, floor, ceil, rint, isnan, isinf
-from libc.stdlib cimport malloc, free
+from libc.limits cimport INT_MAX
+from libc.math cimport fabs, floor, ceil, rint, isnan, isinf, isfinite
+from libc.stdlib cimport calloc, malloc, free
+from libc.string cimport memcpy, memset
 import numpy as np
 cimport numpy as cnp
 
@@ -399,6 +401,8 @@ def find_semicont_violation_fast(
 
 def collect_and_score_frac_vars_fast(
     double[::1] x_lp,
+    double[::1] node_lb,
+    double[::1] node_ub,
     signed char[::1] var_type,
     double[::1] obj,
     double[::1] down_sum,
@@ -427,7 +431,7 @@ def collect_and_score_frac_vars_fast(
         for j in range(num_vars):
             if var_type[j] == VAR_CONTINUOUS:
                 continue
-            v = x_lp[j]
+            v = _clamp_c(x_lp[j], node_lb[j], node_ub[j])
             frac = v - floor(v)
             if frac > int_tol and frac < 1.0 - int_tol:
                 frac_up = 1.0 - frac
@@ -497,3 +501,762 @@ def build_polish_bounds_fast(
                 pub_v[j] = ub[j]
 
     return p_lb, p_ub
+
+
+cdef class BoundDelta:
+    """Compact persistent immutable single-variable monotonic bound tightening (~48 bytes)."""
+
+    cdef public BoundDelta parent
+    cdef public int var_idx
+    cdef public double lb
+    cdef public double ub
+
+    def __cinit__(self, BoundDelta parent, int var_idx, double lb, double ub):
+        self.parent = parent
+        self.var_idx = var_idx
+        self.lb = lb
+        self.ub = ub
+
+
+def materialize_bounds_fast(
+    BoundDelta head,
+    const double[::1] root_lb,
+    const double[::1] root_ub,
+    double[::1] out_lb,
+    double[::1] out_ub,
+    int num_vars,
+) -> None:
+    """Materialize node bounds from compact BoundDelta chain into reusable worker buffers."""
+    cdef int j
+    cdef BoundDelta d = head
+    cdef double* olb
+    cdef double* oub
+    if num_vars <= 0:
+        return
+    olb = &out_lb[0]
+    oub = &out_ub[0]
+    memcpy(olb, &root_lb[0], <size_t>num_vars * sizeof(double))
+    memcpy(oub, &root_ub[0], <size_t>num_vars * sizeof(double))
+    while d is not None:
+        j = d.var_idx
+        if d.lb > olb[j]:
+            olb[j] = d.lb
+        if d.ub < oub[j]:
+            oub[j] = d.ub
+        d = d.parent
+
+
+cdef void _sort_idx_desc_c(int* idx, double* scores, int lo, int hi) noexcept nogil:
+    cdef int i, j, mid, pivot, tmp, key
+    cdef double pivot_s, key_s
+    if hi - lo <= 16:
+        for i in range(lo + 1, hi + 1):
+            key = idx[i]
+            key_s = scores[key]
+            j = i - 1
+            while j >= lo and (scores[idx[j]] < key_s or (scores[idx[j]] == key_s and idx[j] > key)):
+                idx[j + 1] = idx[j]
+                j -= 1
+            idx[j + 1] = key
+        return
+    mid = (lo + hi) >> 1
+    pivot = idx[mid]
+    pivot_s = scores[pivot]
+    i = lo
+    j = hi
+    while i <= j:
+        while scores[idx[i]] > pivot_s or (scores[idx[i]] == pivot_s and idx[i] < pivot):
+            i += 1
+        while scores[idx[j]] < pivot_s or (scores[idx[j]] == pivot_s and idx[j] > pivot):
+            j -= 1
+        if i <= j:
+            tmp = idx[i]
+            idx[i] = idx[j]
+            idx[j] = tmp
+            i += 1
+            j -= 1
+    if lo < j:
+        _sort_idx_desc_c(idx, scores, lo, j)
+    if i < hi:
+        _sort_idx_desc_c(idx, scores, i, hi)
+
+
+def select_branch_candidates_fast(
+    const double[::1] x_lp,
+    const double[::1] node_lb,
+    const double[::1] node_ub,
+    const signed char[::1] var_type,
+    const double[::1] obj,
+    const double[::1] down_sum,
+    const double[::1] up_sum,
+    const int[::1] down_count,
+    const int[::1] up_count,
+    double global_down_avg,
+    double global_up_avg,
+    bint has_global_down,
+    bint has_global_up,
+    int reliability_threshold,
+    bint allow_sb,
+    int num_vars,
+    double int_tol,
+):
+    """Single-pass C nogil branching candidate evaluation.
+    When all fractional candidates are reliable (or allow_sb=False, ~99% of nodes),
+    performs ZERO malloc/free and ZERO NumPy sorting/allocations!
+    Only allocates & sorts candidate arrays when strong branching is actually needed.
+    """
+    if num_vars <= 0:
+        return 0, -1, 0.0, 0.0, False, None, None, None, None, None
+
+    cdef int j, k, count = 0, dc, uc, best_var = -1
+    cdef double v, fl, frac, frac_up, abs_cj, avg_d, avg_u, avg_d_est, avg_u_est, est_d, est_u, s, best_score = -1.0
+    cdef double best_d_deg = 0.0, best_u_deg = 0.0, d_deg, u_deg
+    cdef bint any_unreliable = False, is_rel, need_sb = False
+
+    # Pass 1: pure register scan in nogil — zero heap allocations on ~99% of B&B nodes
+    with nogil:
+        for j in range(num_vars):
+            if var_type[j] == VAR_CONTINUOUS:
+                continue
+            if node_ub[j] - node_lb[j] <= int_tol:
+                continue
+            v = _clamp_c(x_lp[j], node_lb[j], node_ub[j])
+            fl = floor(v)
+            frac = v - fl
+            if frac > int_tol and frac < 1.0 - int_tol:
+                frac_up = 1.0 - frac
+                abs_cj = fabs(obj[j])
+                dc = down_count[j]
+                uc = up_count[j]
+                if dc > 0:
+                    avg_d = down_sum[j] / dc
+                    avg_d_est = avg_d
+                elif has_global_down:
+                    avg_d = global_down_avg
+                    avg_d_est = global_down_avg
+                else:
+                    avg_d = abs_cj if abs_cj > 1e-3 else 1e-3
+                    avg_d_est = 1e-3
+                if uc > 0:
+                    avg_u = up_sum[j] / uc
+                    avg_u_est = avg_u
+                elif has_global_up:
+                    avg_u = global_up_avg
+                    avg_u_est = global_up_avg
+                else:
+                    avg_u = abs_cj if abs_cj > 1e-3 else 1e-3
+                    avg_u_est = 1e-3
+
+                est_d = avg_d * frac
+                est_u = avg_u * frac_up
+                if est_d < 1e-6:
+                    est_d = 1e-6
+                if est_u < 1e-6:
+                    est_u = 1e-6
+                s = est_d * est_u
+                if isnan(s):
+                    s = 0.0
+
+                is_rel = (dc >= reliability_threshold) and (uc >= reliability_threshold)
+                if not is_rel:
+                    any_unreliable = True
+
+                d_deg = avg_d_est * frac
+                u_deg = avg_u_est * frac_up
+                if s > best_score:
+                    best_score = s
+                    best_var = j
+                    best_d_deg = d_deg
+                    best_u_deg = u_deg
+                count += 1
+
+        need_sb = (count > 1) and allow_sb and any_unreliable
+
+    if not need_sb:
+        return count, best_var, best_d_deg, best_u_deg, False, None, None, None, None, None
+
+    # Pass 2 (rare ~1% nodes needing strong branching): populate & sort candidate arrays
+    cdef int* frac_buf = <int*>malloc(<size_t>count * sizeof(int))
+    cdef double* score_by_var = <double*>malloc(<size_t>num_vars * sizeof(double))
+    cdef double* ddeg_by_var = <double*>malloc(<size_t>num_vars * sizeof(double))
+    cdef double* udeg_by_var = <double*>malloc(<size_t>num_vars * sizeof(double))
+    cdef unsigned char* rel_by_var = <unsigned char*>malloc(<size_t>num_vars * sizeof(unsigned char))
+    if frac_buf == NULL or score_by_var == NULL or ddeg_by_var == NULL or udeg_by_var == NULL or rel_by_var == NULL:
+        if frac_buf != NULL: free(frac_buf)
+        if score_by_var != NULL: free(score_by_var)
+        if ddeg_by_var != NULL: free(ddeg_by_var)
+        if udeg_by_var != NULL: free(udeg_by_var)
+        if rel_by_var != NULL: free(rel_by_var)
+        raise MemoryError()
+
+    cdef cnp.ndarray[cnp.int32_t, ndim=1] out_idx
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] out_scores
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] out_ddeg
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] out_udeg
+    cdef cnp.ndarray[cnp.uint8_t, ndim=1] out_rel
+    cdef int[::1] oi_v
+    cdef double[::1] os_v
+    cdef double[::1] od_v
+    cdef double[::1] ou_v
+    cdef unsigned char[::1] or_v
+    cdef int pos = 0
+
+    try:
+        with nogil:
+            for j in range(num_vars):
+                if var_type[j] == VAR_CONTINUOUS:
+                    continue
+                if node_ub[j] - node_lb[j] <= int_tol:
+                    continue
+                v = _clamp_c(x_lp[j], node_lb[j], node_ub[j])
+                fl = floor(v)
+                frac = v - fl
+                if frac > int_tol and frac < 1.0 - int_tol and pos < count:
+                    frac_up = 1.0 - frac
+                    abs_cj = fabs(obj[j])
+                    dc = down_count[j]
+                    uc = up_count[j]
+                    if dc > 0:
+                        avg_d = down_sum[j] / dc
+                        avg_d_est = avg_d
+                    elif has_global_down:
+                        avg_d = global_down_avg
+                        avg_d_est = global_down_avg
+                    else:
+                        avg_d = abs_cj if abs_cj > 1e-3 else 1e-3
+                        avg_d_est = 1e-3
+                    if uc > 0:
+                        avg_u = up_sum[j] / uc
+                        avg_u_est = avg_u
+                    elif has_global_up:
+                        avg_u = global_up_avg
+                        avg_u_est = global_up_avg
+                    else:
+                        avg_u = abs_cj if abs_cj > 1e-3 else 1e-3
+                        avg_u_est = 1e-3
+
+                    est_d = avg_d * frac
+                    est_u = avg_u * frac_up
+                    if est_d < 1e-6:
+                        est_d = 1e-6
+                    if est_u < 1e-6:
+                        est_u = 1e-6
+                    s = est_d * est_u
+                    if isnan(s):
+                        s = 0.0
+
+                    is_rel = (dc >= reliability_threshold) and (uc >= reliability_threshold)
+                    frac_buf[pos] = j
+                    score_by_var[j] = s
+                    ddeg_by_var[j] = avg_d_est * frac
+                    udeg_by_var[j] = avg_u_est * frac_up
+                    rel_by_var[j] = 1 if is_rel else 0
+                    pos += 1
+
+            if pos > 1:
+                _sort_idx_desc_c(frac_buf, score_by_var, 0, pos - 1)
+
+        out_idx = np.empty(pos, dtype=np.int32)
+        out_scores = np.empty(pos, dtype=np.float64)
+        out_ddeg = np.empty(pos, dtype=np.float64)
+        out_udeg = np.empty(pos, dtype=np.float64)
+        out_rel = np.empty(pos, dtype=np.uint8)
+        oi_v = out_idx
+        os_v = out_scores
+        od_v = out_ddeg
+        ou_v = out_udeg
+        or_v = out_rel
+        with nogil:
+            for k in range(pos):
+                j = frac_buf[k]
+                oi_v[k] = j
+                os_v[k] = score_by_var[j]
+                od_v[k] = ddeg_by_var[j]
+                ou_v[k] = udeg_by_var[j]
+                or_v[k] = rel_by_var[j]
+        return pos, best_var, best_d_deg, best_u_deg, True, out_idx, out_scores, out_ddeg, out_udeg, out_rel
+    finally:
+        free(frac_buf)
+        free(score_by_var)
+        free(ddeg_by_var)
+        free(udeg_by_var)
+        free(rel_by_var)
+
+
+cdef class NodePropagator:
+    """Per-worker zero-GIL Cython local domain propagator for Branch-and-Cut nodes.
+    Runs incremental FBBT/VUB, flat CSR ConflictGraph propagation, and Reduced-Cost Fixing
+    entirely inside C nogil so all worker threads scale linearly without GIL contention.
+    """
+
+    cdef int num_vars
+    cdef int num_rows
+    cdef int prop_rows_limit
+    cdef int max_row_pops
+    cdef bint has_cg
+
+    # Keep Python references alive while holding raw C pointers
+    cdef object _keep_refs
+    cdef const signed char* var_type
+    cdef const unsigned char* is_semicont
+    cdef const int* csr_row_ptr
+    cdef const int* csr_col_idx
+    cdef const double* csr_val
+    cdef const double* row_lhs
+    cdef const double* row_rhs
+    cdef const int* csc_col_ptr
+    cdef const int* csc_col_rows
+    cdef const int* cg_ptr
+    cdef const int* cg_adj
+    cdef int cg_num_lits
+
+    # Reusable per-worker C work buffers
+    cdef int* row_queue
+    cdef int* row_stamp
+    cdef int stamp
+    cdef int* seed_buf
+    cdef int* chg_var
+    cdef double* chg_lb
+    cdef double* chg_ub
+    cdef int chg_cap
+
+    def __cinit__(
+        self,
+        int num_vars,
+        int num_rows,
+        int prop_rows_limit,
+        signed char[::1] var_type,
+        unsigned char[::1] is_semicont_u8,
+        int[::1] csr_row_ptr,
+        int[::1] csr_col_idx,
+        double[::1] csr_val,
+        double[::1] row_lhs,
+        double[::1] row_rhs,
+        int[::1] csc_col_ptr,
+        int[::1] csc_col_rows,
+        int[::1] cg_ptr,
+        int[::1] cg_adj,
+    ):
+        self.num_vars = num_vars
+        self.num_rows = num_rows
+        self.prop_rows_limit = prop_rows_limit if prop_rows_limit < num_rows else num_rows
+        self.max_row_pops = 64
+        self.stamp = 0
+
+        self._keep_refs = (
+            var_type, is_semicont_u8, csr_row_ptr, csr_col_idx, csr_val,
+            row_lhs, row_rhs, csc_col_ptr, csc_col_rows, cg_ptr, cg_adj,
+        )
+        self.var_type = &var_type[0] if num_vars > 0 else NULL
+        self.is_semicont = &is_semicont_u8[0] if num_vars > 0 else NULL
+        self.csr_row_ptr = &csr_row_ptr[0]
+        self.csr_col_idx = &csr_col_idx[0] if csr_col_idx.shape[0] > 0 else NULL
+        self.csr_val = &csr_val[0] if csr_val.shape[0] > 0 else NULL
+        self.row_lhs = &row_lhs[0] if num_rows > 0 else NULL
+        self.row_rhs = &row_rhs[0] if num_rows > 0 else NULL
+        self.csc_col_ptr = &csc_col_ptr[0]
+        self.csc_col_rows = &csc_col_rows[0] if csc_col_rows.shape[0] > 0 else NULL
+
+        self.cg_num_lits = <int>(cg_ptr.shape[0] - 1) if cg_ptr is not None and cg_ptr.shape[0] > 1 else 0
+        self.has_cg = (self.cg_num_lits > 0) and (cg_adj is not None) and (cg_adj.shape[0] > 0)
+        self.cg_ptr = &cg_ptr[0] if self.has_cg else NULL
+        self.cg_adj = &cg_adj[0] if self.has_cg else NULL
+
+        cdef int q_cap = num_rows if num_rows > 16 else 16
+        cdef int v_cap = num_vars if num_vars > 16 else 16
+        self.chg_cap = (num_vars * 4) if (num_vars * 4) > 64 else 64
+
+        self.row_queue = <int*>malloc(<size_t>q_cap * sizeof(int))
+        self.row_stamp = <int*>calloc(<size_t>q_cap, sizeof(int))
+        self.seed_buf = <int*>malloc(<size_t>v_cap * sizeof(int))
+        self.chg_var = <int*>malloc(<size_t>self.chg_cap * sizeof(int))
+        self.chg_lb = <double*>malloc(<size_t>self.chg_cap * sizeof(double))
+        self.chg_ub = <double*>malloc(<size_t>self.chg_cap * sizeof(double))
+        if (
+            self.row_queue == NULL or self.row_stamp == NULL or self.seed_buf == NULL
+            or self.chg_var == NULL or self.chg_lb == NULL or self.chg_ub == NULL
+        ):
+            raise MemoryError("Failed to allocate NodePropagator buffers")
+
+    def __dealloc__(self):
+        if self.row_queue != NULL: free(self.row_queue)
+        if self.row_stamp != NULL: free(self.row_stamp)
+        if self.seed_buf != NULL: free(self.seed_buf)
+        if self.chg_var != NULL: free(self.chg_var)
+        if self.chg_lb != NULL: free(self.chg_lb)
+        if self.chg_ub != NULL: free(self.chg_ub)
+
+    cdef inline int _enqueue_rows_c(self, int j, int cur_stamp, int q_tail, int q_cap) noexcept nogil:
+        cdef int start = self.csc_col_ptr[j]
+        cdef int end = self.csc_col_ptr[j + 1]
+        cdef int k, r
+        for k in range(start, end):
+            r = self.csc_col_rows[k]
+            if self.row_stamp[r] != cur_stamp and q_tail < q_cap:
+                self.row_stamp[r] = cur_stamp
+                self.row_queue[q_tail] = r
+                q_tail += 1
+        return q_tail
+
+    cdef inline int _propagate_conflicts_c(
+        self, int j, double* lb, double* ub, int cur_stamp, int q_tail, int q_cap, int* chg_cnt_p
+    ) noexcept nogil:
+        cdef int fixed_lit, start, end, k, nb_lit, nb_var, cc
+        if (not self.has_cg) or self.var_type[j] != VAR_BINARY:
+            return q_tail
+        if lb[j] >= 1.0 - 1e-6 and ub[j] >= 1.0 - 1e-6:
+            fixed_lit = 2 * j
+        elif ub[j] <= 1e-6 and lb[j] <= 1e-6:
+            fixed_lit = 2 * j + 1
+        else:
+            return q_tail
+        if fixed_lit < 0 or fixed_lit >= self.cg_num_lits:
+            return q_tail
+        start = self.cg_ptr[fixed_lit]
+        end = self.cg_ptr[fixed_lit + 1]
+        for k in range(start, end):
+            nb_lit = self.cg_adj[k]
+            nb_var = nb_lit >> 1
+            if nb_var < 0 or nb_var >= self.num_vars or self.is_semicont[nb_var] != 0:
+                continue
+            if (nb_lit & 1) == 0:
+                if lb[nb_var] > 1e-5:
+                    return -1
+                if ub[nb_var] > 1e-6:
+                    ub[nb_var] = 0.0
+                    cc = chg_cnt_p[0]
+                    if cc < self.chg_cap:
+                        self.chg_var[cc] = nb_var
+                        self.chg_lb[cc] = lb[nb_var]
+                        self.chg_ub[cc] = 0.0
+                        chg_cnt_p[0] = cc + 1
+                    q_tail = self._enqueue_rows_c(nb_var, cur_stamp, q_tail, q_cap)
+            else:
+                if ub[nb_var] < 1.0 - 1e-5:
+                    return -1
+                if lb[nb_var] < 1.0 - 1e-6:
+                    lb[nb_var] = 1.0
+                    cc = chg_cnt_p[0]
+                    if cc < self.chg_cap:
+                        self.chg_var[cc] = nb_var
+                        self.chg_lb[cc] = 1.0
+                        self.chg_ub[cc] = ub[nb_var]
+                        chg_cnt_p[0] = cc + 1
+                    q_tail = self._enqueue_rows_c(nb_var, cur_stamp, q_tail, q_cap)
+        return q_tail
+
+    cdef inline bint _is_sig_ub_c(self, int j, double imp_ub, double cur_ub) noexcept nogil:
+        cdef double margin
+        if isinf(cur_ub):
+            return True
+        if self.var_type[j] != VAR_CONTINUOUS:
+            return imp_ub <= cur_ub - 1.0 + 1e-9
+        margin = 1e-4 * fabs(cur_ub)
+        if margin < 1e-5:
+            margin = 1e-5
+        return imp_ub < cur_ub - margin
+
+    cdef inline bint _is_sig_lb_c(self, int j, double imp_lb, double cur_lb) noexcept nogil:
+        cdef double margin
+        if isinf(cur_lb):
+            return True
+        if self.var_type[j] != VAR_CONTINUOUS:
+            return imp_lb >= cur_lb + 1.0 - 1e-9
+        margin = 1e-4 * fabs(cur_lb)
+        if margin < 1e-5:
+            margin = 1e-5
+        return imp_lb > cur_lb + margin
+
+    cdef bint _propagate_seeds_c(self, int seed_count, double* lb, double* ub, int* chg_cnt_p) noexcept nogil:
+        cdef int cur_stamp, q_head = 0, q_tail = 0, q_cap = self.num_rows if self.num_rows > 16 else 16
+        cdef int s, j, r, popped = 0, start, end, k, min_inf, max_inf, min_inf_pos, max_inf_pos, cc
+        cdef double lhs, rhs, min_act, max_act, a, lj, uj, tol, rest_min, rest_max, eps, imp_ub, imp_lb, new_ub, new_lb
+
+        chg_cnt_p[0] = 0
+        if seed_count <= 0 or self.num_vars <= 0:
+            return True
+
+        self.stamp += 1
+        if self.stamp >= INT_MAX - 1:
+            memset(self.row_stamp, 0, <size_t>q_cap * sizeof(int))
+            self.stamp = 1
+        cur_stamp = self.stamp
+
+        for s in range(seed_count):
+            j = self.seed_buf[s]
+            if j < 0 or j >= self.num_vars:
+                continue
+            if lb[j] > ub[j] + 1e-5:
+                return False
+            q_tail = self._enqueue_rows_c(j, cur_stamp, q_tail, q_cap)
+            q_tail = self._propagate_conflicts_c(j, lb, ub, cur_stamp, q_tail, q_cap, chg_cnt_p)
+            if q_tail < 0:
+                return False
+
+        while q_head < q_tail and popped < self.max_row_pops:
+            r = self.row_queue[q_head]
+            q_head += 1
+            popped += 1
+
+            start = self.csr_row_ptr[r]
+            end = self.csr_row_ptr[r + 1]
+            lhs = self.row_lhs[r]
+            rhs = self.row_rhs[r]
+
+            # Pass A: RHS check & tightening (sum a_k x_k <= rhs)
+            if not isinf(rhs):
+                min_act = 0.0
+                min_inf = 0
+                min_inf_pos = -1
+                for k in range(start, end):
+                    j = self.csr_col_idx[k]
+                    a = self.csr_val[k]
+                    if a > 0.0:
+                        lj = lb[j]
+                        if isinf(lj):
+                            min_inf += 1
+                            min_inf_pos = k
+                        else:
+                            min_act += a * lj
+                    elif a < 0.0:
+                        uj = ub[j]
+                        if isinf(uj):
+                            min_inf += 1
+                            min_inf_pos = k
+                        else:
+                            min_act += a * uj
+                if min_inf == 0:
+                    tol = 1e-5 * (1.0 + fabs(rhs) + fabs(min_act))
+                    if min_act > rhs + tol:
+                        return False
+                if min_inf <= 1:
+                    for k in range(start, end):
+                        if min_inf == 1 and k != min_inf_pos:
+                            continue
+                        j = self.csr_col_idx[k]
+                        if self.is_semicont[j] != 0:
+                            continue
+                        a = self.csr_val[k]
+                        if fabs(a) < 1e-9:
+                            continue
+                        rest_min = (min_act - (a * lb[j] if a > 0.0 else a * ub[j])) if min_inf == 0 else min_act
+                        eps = 1e-7 * (1.0 + fabs(rhs) + fabs(rest_min))
+                        if a > 0.0:
+                            imp_ub = floor((rhs - rest_min) / a + 1e-6) if self.var_type[j] != VAR_CONTINUOUS else ((rhs - rest_min + eps) / a)
+                            if imp_ub < lb[j] - 1e-5 * (1.0 + fabs(lb[j])):
+                                return False
+                            if self._is_sig_ub_c(j, imp_ub, ub[j]):
+                                new_ub = lb[j] if lb[j] > imp_ub else imp_ub
+                                ub[j] = new_ub
+                                cc = chg_cnt_p[0]
+                                if cc < self.chg_cap:
+                                    self.chg_var[cc] = j
+                                    self.chg_lb[cc] = lb[j]
+                                    self.chg_ub[cc] = new_ub
+                                    chg_cnt_p[0] = cc + 1
+                                q_tail = self._enqueue_rows_c(j, cur_stamp, q_tail, q_cap)
+                                q_tail = self._propagate_conflicts_c(j, lb, ub, cur_stamp, q_tail, q_cap, chg_cnt_p)
+                                if q_tail < 0:
+                                    return False
+                        else:
+                            imp_lb = ceil((rhs - rest_min) / a - 1e-6) if self.var_type[j] != VAR_CONTINUOUS else ((rhs - rest_min + eps) / a)
+                            if imp_lb > ub[j] + 1e-5 * (1.0 + fabs(ub[j])):
+                                return False
+                            if self._is_sig_lb_c(j, imp_lb, lb[j]):
+                                new_lb = ub[j] if ub[j] < imp_lb else imp_lb
+                                lb[j] = new_lb
+                                cc = chg_cnt_p[0]
+                                if cc < self.chg_cap:
+                                    self.chg_var[cc] = j
+                                    self.chg_lb[cc] = new_lb
+                                    self.chg_ub[cc] = ub[j]
+                                    chg_cnt_p[0] = cc + 1
+                                q_tail = self._enqueue_rows_c(j, cur_stamp, q_tail, q_cap)
+                                q_tail = self._propagate_conflicts_c(j, lb, ub, cur_stamp, q_tail, q_cap, chg_cnt_p)
+                                if q_tail < 0:
+                                    return False
+
+            # Pass B: LHS check & tightening (sum a_k x_k >= lhs), fresh bounds
+            if not isinf(lhs):
+                max_act = 0.0
+                max_inf = 0
+                max_inf_pos = -1
+                for k in range(start, end):
+                    j = self.csr_col_idx[k]
+                    a = self.csr_val[k]
+                    if a > 0.0:
+                        uj = ub[j]
+                        if isinf(uj):
+                            max_inf += 1
+                            max_inf_pos = k
+                        else:
+                            max_act += a * uj
+                    elif a < 0.0:
+                        lj = lb[j]
+                        if isinf(lj):
+                            max_inf += 1
+                            max_inf_pos = k
+                        else:
+                            max_act += a * lj
+                if max_inf == 0:
+                    tol = 1e-5 * (1.0 + fabs(lhs) + fabs(max_act))
+                    if max_act < lhs - tol:
+                        return False
+                if max_inf <= 1:
+                    for k in range(start, end):
+                        if max_inf == 1 and k != max_inf_pos:
+                            continue
+                        j = self.csr_col_idx[k]
+                        if self.is_semicont[j] != 0:
+                            continue
+                        a = self.csr_val[k]
+                        if fabs(a) < 1e-9:
+                            continue
+                        rest_max = (max_act - (a * ub[j] if a > 0.0 else a * lb[j])) if max_inf == 0 else max_act
+                        eps = 1e-7 * (1.0 + fabs(lhs) + fabs(rest_max))
+                        if a > 0.0:
+                            imp_lb = ceil((lhs - rest_max) / a - 1e-6) if self.var_type[j] != VAR_CONTINUOUS else ((lhs - rest_max - eps) / a)
+                            if imp_lb > ub[j] + 1e-5 * (1.0 + fabs(ub[j])):
+                                return False
+                            if self._is_sig_lb_c(j, imp_lb, lb[j]):
+                                new_lb = ub[j] if ub[j] < imp_lb else imp_lb
+                                lb[j] = new_lb
+                                cc = chg_cnt_p[0]
+                                if cc < self.chg_cap:
+                                    self.chg_var[cc] = j
+                                    self.chg_lb[cc] = new_lb
+                                    self.chg_ub[cc] = ub[j]
+                                    chg_cnt_p[0] = cc + 1
+                                q_tail = self._enqueue_rows_c(j, cur_stamp, q_tail, q_cap)
+                                q_tail = self._propagate_conflicts_c(j, lb, ub, cur_stamp, q_tail, q_cap, chg_cnt_p)
+                                if q_tail < 0:
+                                    return False
+                        else:
+                            imp_ub = floor((lhs - rest_max) / a + 1e-6) if self.var_type[j] != VAR_CONTINUOUS else ((lhs - rest_max - eps) / a)
+                            if imp_ub < lb[j] - 1e-5 * (1.0 + fabs(lb[j])):
+                                return False
+                            if self._is_sig_ub_c(j, imp_ub, ub[j]):
+                                new_ub = lb[j] if lb[j] > imp_ub else imp_ub
+                                ub[j] = new_ub
+                                cc = chg_cnt_p[0]
+                                if cc < self.chg_cap:
+                                    self.chg_var[cc] = j
+                                    self.chg_lb[cc] = lb[j]
+                                    self.chg_ub[cc] = new_ub
+                                    chg_cnt_p[0] = cc + 1
+                                q_tail = self._enqueue_rows_c(j, cur_stamp, q_tail, q_cap)
+                                q_tail = self._propagate_conflicts_c(j, lb, ub, cur_stamp, q_tail, q_cap, chg_cnt_p)
+                                if q_tail < 0:
+                                    return False
+        return True
+
+    cdef BoundDelta _chain_changes(self, BoundDelta base, int chg_cnt):
+        cdef int k
+        cdef BoundDelta cur = base
+        for k in range(chg_cnt):
+            cur = BoundDelta(cur, self.chg_var[k], self.chg_lb[k], self.chg_ub[k])
+        return cur
+
+    def propagate_single(self, int var_idx, double[::1] lb, double[::1] ub, BoundDelta base_bounds=None):
+        cdef int chg_cnt = 0
+        cdef bint ok
+        if var_idx < 0 or var_idx >= self.num_vars:
+            return True, base_bounds
+        self.seed_buf[0] = var_idx
+        with nogil:
+            ok = self._propagate_seeds_c(1, &lb[0], &ub[0], &chg_cnt)
+        if not ok:
+            return False, base_bounds
+        if chg_cnt > 0:
+            return True, self._chain_changes(base_bounds, chg_cnt)
+        return True, base_bounds
+
+    def apply_rc_fixing_and_propagate(
+        self,
+        double obj_val,
+        double global_cutoff,
+        const double[::1] reduced_costs,
+        const signed char[::1] var_status,
+        const double[::1] x_lp,
+        double[::1] lb,
+        double[::1] ub,
+        BoundDelta base_bounds=None,
+    ):
+        """Run Reduced-Cost Variable Fixing + follow-up FBBT/ConflictGraph propagation in C nogil.
+        Returns (feasible, lp_violated, new_bounds).
+        """
+        cdef int n = self.num_vars
+        cdef int j, fixed_cnt = 0, chg_cnt = 0, prop_chg = 0, k
+        cdef double gap, safe_gap, lj, uj, dj, max_delta, new_ub, new_lb, xv
+        cdef signed char st
+        cdef bint ok = True, lp_violated = False
+        cdef BoundDelta cur = base_bounds
+
+        if n <= 0 or (not isfinite(global_cutoff)) or (not isfinite(obj_val)):
+            return True, False, base_bounds
+        gap = global_cutoff - obj_val
+        if gap <= 0.0 or gap > 1e12:
+            return True, False, base_bounds
+        if reduced_costs.shape[0] < n or var_status.shape[0] < n:
+            return True, False, base_bounds
+
+        with nogil:
+            # Verify structural dual feasibility before trusting reduced costs
+            for j in range(n):
+                st = var_status[j]
+                if st == 1 and reduced_costs[j] < -1e-5:
+                    fixed_cnt = -1
+                    break
+                if st == 2 and reduced_costs[j] > 1e-5:
+                    fixed_cnt = -1
+                    break
+
+            if fixed_cnt >= 0:
+                safe_gap = gap + 1e-6 * (1.0 + fabs(global_cutoff))
+                for j in range(n):
+                    if self.var_type[j] == VAR_CONTINUOUS or self.is_semicont[j] != 0:
+                        continue
+                    lj = lb[j]
+                    uj = ub[j]
+                    if uj - lj <= 1e-6:
+                        continue
+                    st = var_status[j]
+                    dj = reduced_costs[j]
+                    if st == 1 and dj > 1e-6 and (not isinf(lj)):
+                        max_delta = safe_gap / dj
+                        if isinf(uj) or lj + max_delta < uj - 0.5:
+                            new_ub = floor(lj + max_delta)
+                            if new_ub < uj - 1e-9 and new_ub >= lj - 1e-9:
+                                ub[j] = lj if lj > new_ub else new_ub
+                                self.seed_buf[fixed_cnt] = j
+                                fixed_cnt += 1
+                    elif st == 2 and dj < -1e-6 and (not isinf(uj)):
+                        max_delta = safe_gap / (-dj)
+                        if isinf(lj) or uj - max_delta > lj + 0.5:
+                            new_lb = ceil(uj - max_delta)
+                            if new_lb > lj + 1e-9 and new_lb <= uj + 1e-9:
+                                lb[j] = uj if uj < new_lb else new_lb
+                                self.seed_buf[fixed_cnt] = j
+                                fixed_cnt += 1
+
+                if fixed_cnt > 0:
+                    ok = self._propagate_seeds_c(fixed_cnt, &lb[0], &ub[0], &prop_chg)
+                    if ok:
+                        for j in range(n):
+                            xv = x_lp[j]
+                            if xv < lb[j] - 1e-6 or xv > ub[j] + 1e-6:
+                                lp_violated = True
+                                break
+
+        if fixed_cnt <= 0:
+            return True, False, base_bounds
+        if not ok:
+            return False, False, base_bounds
+
+        # Chain RC-fixed bounds + any propagated bounds
+        for k in range(fixed_cnt):
+            j = self.seed_buf[k]
+            cur = BoundDelta(cur, j, lb[j], ub[j])
+        if prop_chg > 0:
+            cur = self._chain_changes(cur, prop_chg)
+        return True, lp_violated, cur

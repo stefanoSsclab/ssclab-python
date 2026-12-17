@@ -286,11 +286,11 @@ cdef class DualSimplexSolver:
         self.rhs_work = <double*>calloc(new_row_cap, sizeof(double))
         self.flip_rhs_work = <double*>calloc(new_row_cap, sizeof(double))
         self.alpha_work = <double*>calloc(new_col_cap, sizeof(double))
-        self.cand_col = <int*>malloc(new_col_cap * sizeof(int))
-        self.cand_ratio = <double*>malloc(new_col_cap * sizeof(double))
-        self.cand_abs_alpha = <double*>malloc(new_col_cap * sizeof(double))
-        self.cand_order = <int*>malloc(new_col_cap * sizeof(int))
-        self.tmp_sort_order = <int*>malloc(new_col_cap * sizeof(int))
+        self.cand_col = <int*>calloc(new_col_cap, sizeof(int))
+        self.cand_ratio = <double*>calloc(new_col_cap, sizeof(double))
+        self.cand_abs_alpha = <double*>calloc(new_col_cap, sizeof(double))
+        self.cand_order = <int*>calloc(new_col_cap, sizeof(int))
+        self.tmp_sort_order = <int*>calloc(new_col_cap, sizeof(int))
 
         if (
             self.cost == NULL or self.orig_cost == NULL or self.lb == NULL or self.ub == NULL
@@ -381,7 +381,7 @@ cdef class DualSimplexSolver:
         if self.total_cols > 0:
             sv = status_arr
             memcpy(&sv[0], self.var_status, self.total_cols * sizeof(signed char))
-        return BasisSnapshot(basis_arr, status_arr, self.m)
+        return BasisSnapshot(basis_arr, status_arr, self.m, False)
 
     cdef void _init_all_logical_basis_c(self) noexcept nogil:
         cdef int i, j
@@ -547,10 +547,8 @@ cdef class DualSimplexSolver:
                 snap = None
 
         if self.n > 0:
-            nlb_arr = np.ascontiguousarray(node_lb, dtype=np.float64)
-            nub_arr = np.ascontiguousarray(node_ub, dtype=np.float64)
-            nlb_v = nlb_arr
-            nub_v = nub_arr
+            nlb_v = node_lb
+            nub_v = node_ub
             memcpy(self.lb, &nlb_v[0], self.n * sizeof(double))
             memcpy(self.ub, &nub_v[0], self.n * sizeof(double))
             memcpy(self.saved_node_lb, &nlb_v[0], self.n * sizeof(double))
@@ -810,8 +808,13 @@ cdef class DualSimplexSolver:
                     rem = 200
                 p1 = self._run_dual_phase_one(rem)
                 if p1 == LP_UNBOUNDED:
+                    feas_check = self._check_primal_feasibility_with_zero_cost(rem)
                     total_iter_out[0] = total_iter
-                    return LP_UNBOUNDED
+                    if feas_check == LP_INFEASIBLE:
+                        return LP_INFEASIBLE
+                    if feas_check == LP_OPTIMAL:
+                        return LP_UNBOUNDED
+                    return feas_check
                 elif p1 != LP_OPTIMAL:
                     total_iter_out[0] = total_iter
                     return p1
@@ -961,14 +964,14 @@ cdef class DualSimplexSolver:
 
     cdef int _run_dual_loop(self, int max_iter, bint disable_perturbation, int* iter_out) noexcept nogil:
         cdef int it = 0, degen_count = 0, i, j, k, idx, col, leave_row
-        cdef int cand_count, num_flips, enter_idx, enter_col, leave_col, f_col
+        cdef int cand_count, num_flips, enter_idx, enter_col, leave_col, f_col, ghost_rejections
         cdef signed char st
-        cdef bint recheck_infeas, can_flip
+        cdef bint recheck_infeas, can_flip, ftran_ineligible
         cdef double p_tol = self.primal_tol
         cdef double d_tol = self.dual_tol
         cdef double piv_tol = self.pivot_tol
         cdef double best_score, leave_infeas, leave_delta, val, lo, hi, infeas, delta, w, score
-        cdef double rho_norm_sq, a, s, abs_a, r, remaining_infeas, theta_stop, rng, slope_red
+        cdef double rho_norm_sq, a, s, s_ftran, abs_a, r, remaining_infeas, theta_stop, rng, slope_red
         cdef double best_abs_alpha, d_abs, relaxed_ratio, pivot_alpha, pivot_ftran, piv_tol_rel
         cdef double abs_pa, abs_pf, max_p, theta, delta_x, target_leave_val, delta_leave, delta_enter
         cdef double enter_old_val, enter_new_val, dual_shift, w_leave, inv_piv, inv_piv_sq, di, ratio, nw
@@ -1032,115 +1035,142 @@ cdef class DualSimplexSolver:
 
             self.matrix.compute_pivot_row_c(self.rho_work, self.alpha_work)
 
-            # 3. Collect eligible nonbasics
-            cand_count = 0
-            for j in range(self.total_cols):
-                st = self.var_status[j]
-                if st == ST_BASIC or st == ST_FIXED:
-                    continue
-                a = self.alpha_work[j]
-                s = leave_delta * a
-                if st == ST_AT_LOWER:
-                    if s < -piv_tol:
-                        abs_a = -s
-                        r = (self.dj[j] if self.dj[j] > 0.0 else 0.0) / abs_a
-                        self.cand_col[cand_count] = j
-                        self.cand_ratio[cand_count] = r
-                        self.cand_abs_alpha[cand_count] = abs_a
-                        self.cand_order[cand_count] = cand_count
-                        cand_count += 1
-                elif st == ST_AT_UPPER:
-                    if s > piv_tol:
-                        abs_a = s
-                        r = (-self.dj[j] if -self.dj[j] > 0.0 else 0.0) / abs_a
-                        self.cand_col[cand_count] = j
-                        self.cand_ratio[cand_count] = r
-                        self.cand_abs_alpha[cand_count] = abs_a
-                        self.cand_order[cand_count] = cand_count
-                        cand_count += 1
-                elif st == ST_FREE:
-                    abs_a = fabs(s)
-                    if abs_a > piv_tol:
-                        self.cand_col[cand_count] = j
-                        self.cand_ratio[cand_count] = 0.0
-                        self.cand_abs_alpha[cand_count] = abs_a
-                        self.cand_order[cand_count] = cand_count
-                        cand_count += 1
-
-            if cand_count == 0:
-                if self.lu.eta_count > 0:
-                    self._refactorize_and_compute_state()
-                    continue
-                iter_out[0] = it
-                return LP_INFEASIBLE
-
-            # 4. BFRT + Harris two-pass selection
-            self._sort_candidates_by_ratio(cand_count)
-
-            remaining_infeas = leave_infeas
-            num_flips = 0
-            theta_stop = self.cand_ratio[self.cand_order[0]]
-
-            for k in range(cand_count):
-                idx = self.cand_order[k]
-                col = self.cand_col[idx]
-                theta_stop = self.cand_ratio[idx]
-
-                can_flip = (
-                    self.var_status[col] != ST_FREE
-                    and (not isinf(self.lb[col]))
-                    and (not isinf(self.ub[col]))
-                    and num_flips < 20
-                )
-                if can_flip:
-                    rng = self.ub[col] - self.lb[col]
-                    slope_red = self.cand_abs_alpha[idx] * rng
-                    if remaining_infeas - slope_red > p_tol:
-                        remaining_infeas -= slope_red
-                        num_flips += 1
+            # 3-5. Collect eligible nonbasics, BFRT+Harris selection, FTRAN stability check
+            # (with up to 4 ghost-pivot rejections if BTRAN disagrees with FTRAN on a fresh LU)
+            ghost_rejections = 0
+            while True:
+                cand_count = 0
+                for j in range(self.total_cols):
+                    st = self.var_status[j]
+                    if st == ST_BASIC or st == ST_FIXED:
                         continue
-                break
+                    a = self.alpha_work[j]
+                    s = leave_delta * a
+                    if st == ST_AT_LOWER:
+                        if s < -piv_tol:
+                            abs_a = -s
+                            r = (self.dj[j] if self.dj[j] > 0.0 else 0.0) / abs_a
+                            self.cand_col[cand_count] = j
+                            self.cand_ratio[cand_count] = r
+                            self.cand_abs_alpha[cand_count] = abs_a
+                            self.cand_order[cand_count] = cand_count
+                            cand_count += 1
+                    elif st == ST_AT_UPPER:
+                        if s > piv_tol:
+                            abs_a = s
+                            r = (-self.dj[j] if -self.dj[j] > 0.0 else 0.0) / abs_a
+                            self.cand_col[cand_count] = j
+                            self.cand_ratio[cand_count] = r
+                            self.cand_abs_alpha[cand_count] = abs_a
+                            self.cand_order[cand_count] = cand_count
+                            cand_count += 1
+                    elif st == ST_FREE:
+                        abs_a = fabs(s)
+                        if abs_a > piv_tol:
+                            self.cand_col[cand_count] = j
+                            self.cand_ratio[cand_count] = 0.0
+                            self.cand_abs_alpha[cand_count] = abs_a
+                            self.cand_order[cand_count] = cand_count
+                            cand_count += 1
 
-            enter_idx = self.cand_order[num_flips]
-            best_abs_alpha = self.cand_abs_alpha[enter_idx]
-            for k in range(num_flips + 1, cand_count):
-                idx = self.cand_order[k]
-                col = self.cand_col[idx]
-                if self.var_status[col] == ST_FREE:
-                    d_abs = 0.0
-                elif self.var_status[col] == ST_AT_LOWER:
-                    d_abs = self.dj[col]
-                else:
-                    d_abs = -self.dj[col]
-                relaxed_ratio = ((d_abs - d_tol) if (d_abs - d_tol) > 0.0 else 0.0) / self.cand_abs_alpha[idx]
-                if relaxed_ratio <= theta_stop + 1e-12:
-                    if self.cand_abs_alpha[idx] > best_abs_alpha:
-                        best_abs_alpha = self.cand_abs_alpha[idx]
-                        enter_idx = idx
-                elif self.cand_ratio[idx] > theta_stop + d_tol / piv_tol:
+                if cand_count == 0:
+                    if self.lu.eta_count > 0:
+                        self._refactorize_and_compute_state()
+                        cand_count = -1
+                        break
+                    iter_out[0] = it
+                    return LP_INFEASIBLE
+
+                # 4. BFRT + Harris two-pass selection
+                self._sort_candidates_by_ratio(cand_count)
+
+                remaining_infeas = leave_infeas
+                num_flips = 0
+                theta_stop = self.cand_ratio[self.cand_order[0]]
+
+                for k in range(cand_count):
+                    idx = self.cand_order[k]
+                    col = self.cand_col[idx]
+                    theta_stop = self.cand_ratio[idx]
+
+                    can_flip = (
+                        self.var_status[col] != ST_FREE
+                        and (not isinf(self.lb[col]))
+                        and (not isinf(self.ub[col]))
+                        and num_flips < 20
+                    )
+                    if can_flip:
+                        rng = self.ub[col] - self.lb[col]
+                        slope_red = self.cand_abs_alpha[idx] * rng
+                        if remaining_infeas - slope_red > p_tol:
+                            remaining_infeas -= slope_red
+                            num_flips += 1
+                            continue
                     break
 
-            enter_col = self.cand_col[enter_idx]
-            pivot_alpha = self.alpha_work[enter_col]
-
-            # 5. FTRAN entering column
-            self.matrix.extract_col_c(enter_col, self.ftran_work)
-            self.lu.ftran_c(self.ftran_work)
-            pivot_ftran = self.ftran_work[leave_row]
-
-            abs_pa = fabs(pivot_alpha)
-            abs_pf = fabs(pivot_ftran)
-            max_p = abs_pa if abs_pa > abs_pf else abs_pf
-            piv_tol_rel = 1e-5 * max_p
-            if piv_tol_rel < 1e-8:
-                piv_tol_rel = 1e-8
-            if abs_pf < piv_tol or fabs(pivot_ftran - pivot_alpha) > piv_tol_rel:
-                if self.lu.eta_count > 0:
-                    self._refactorize_and_compute_state()
-                    continue
-                if abs_pf < 1e-11:
+                if num_flips >= cand_count:
+                    if self.lu.eta_count > 0:
+                        self._refactorize_and_compute_state()
+                        cand_count = -1
+                        break
                     iter_out[0] = it
-                    return LP_NUMERICAL_ERROR
+                    return LP_INFEASIBLE
+
+                enter_idx = self.cand_order[num_flips]
+                best_abs_alpha = self.cand_abs_alpha[enter_idx]
+                for k in range(num_flips + 1, cand_count):
+                    idx = self.cand_order[k]
+                    col = self.cand_col[idx]
+                    if self.var_status[col] == ST_FREE:
+                        d_abs = 0.0
+                    elif self.var_status[col] == ST_AT_LOWER:
+                        d_abs = self.dj[col]
+                    else:
+                        d_abs = -self.dj[col]
+                    relaxed_ratio = ((d_abs - d_tol) if (d_abs - d_tol) > 0.0 else 0.0) / self.cand_abs_alpha[idx]
+                    if relaxed_ratio <= theta_stop + 1e-12:
+                        if self.cand_abs_alpha[idx] > best_abs_alpha:
+                            best_abs_alpha = self.cand_abs_alpha[idx]
+                            enter_idx = idx
+                    elif self.cand_ratio[idx] > theta_stop + d_tol / piv_tol:
+                        break
+
+                enter_col = self.cand_col[enter_idx]
+                pivot_alpha = self.alpha_work[enter_col]
+
+                # 5. FTRAN entering column
+                self.matrix.extract_col_c(enter_col, self.ftran_work)
+                self.lu.ftran_c(self.ftran_work)
+                pivot_ftran = self.ftran_work[leave_row]
+
+                abs_pa = fabs(pivot_alpha)
+                abs_pf = fabs(pivot_ftran)
+                max_p = abs_pa if abs_pa > abs_pf else abs_pf
+                piv_tol_rel = 1e-5 * max_p
+                if piv_tol_rel < 1e-8:
+                    piv_tol_rel = 1e-8
+                s_ftran = leave_delta * pivot_ftran
+                ftran_ineligible = (
+                    (self.var_status[enter_col] == ST_AT_LOWER and s_ftran > -piv_tol)
+                    or (self.var_status[enter_col] == ST_AT_UPPER and s_ftran < piv_tol)
+                    or (self.var_status[enter_col] == ST_FREE and fabs(s_ftran) < piv_tol)
+                )
+                if ftran_ineligible or fabs(pivot_ftran - pivot_alpha) > piv_tol_rel:
+                    if self.lu.eta_count > 0:
+                        self._refactorize_and_compute_state()
+                        cand_count = -1
+                        break
+                    if ftran_ineligible:
+                        if ghost_rejections < 4:
+                            self.alpha_work[enter_col] = 0.0
+                            ghost_rejections += 1
+                            continue
+                        iter_out[0] = it
+                        return LP_NUMERICAL_ERROR
+                break
+
+            if cand_count < 0:
+                continue
 
             # Dual step theta >= 0
             if self.var_status[enter_col] == ST_FREE:

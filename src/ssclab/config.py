@@ -59,12 +59,14 @@ class SolverConfig:
     enable_cuts: bool = True
     enable_heuristics: bool = True
     enable_strong_branching: bool = True
+    enable_rins: bool = True
+    enable_root_probing: bool = True
 
     max_cut_rounds_root: int = 12
     max_cut_rounds_tree: int = 1
-    max_cut_depth_tree: int = 5
-    max_cuts_per_round_root: int = 40
-    max_cuts_per_round_tree: int = 15
+    max_cut_depth_tree: int = 4
+    max_cuts_per_round_root: int = 30
+    max_cuts_per_round_tree: int = 8
     min_cut_efficacy_root: float = 1e-4
     min_cut_efficacy_tree: float = 1e-3
     max_cut_parallelism: float = 0.90
@@ -73,7 +75,29 @@ class SolverConfig:
     strong_branch_candidates_root: int = 8
     strong_branch_candidates_tree: int = 4
     strong_branch_iter_limit: int = 50
-    max_plunge_depth: int = 12
+    max_plunge_depth: int = 24
+
+    def for_rins_sub_mip(self, max_simplexes: int) -> SolverConfig:
+        """Create a lightweight single-threaded config for a bounded RINS sub-MIP solve."""
+        return SolverConfig(
+            primal_tol=self.primal_tol,
+            dual_tol=self.dual_tol,
+            int_tol=self.int_tol,
+            feas_check_tol=self.feas_check_tol,
+            pivot_tol=self.pivot_tol,
+            zero_tol=self.zero_tol,
+            zero_reduced_cost_tol=self.zero_reduced_cost_tol,
+            num_threads=1,
+            max_simplexes=int(max_simplexes),
+            max_lp_iterations=min(self.max_lp_iterations, 50_000),
+            just_take_feasible=False,
+            enable_presolve=True,
+            enable_cuts=False,
+            enable_heuristics=True,
+            enable_strong_branching=False,
+            enable_rins=False,
+            enable_root_probing=False,
+        )
 
     @classmethod
     def from_epsilons(
@@ -162,15 +186,16 @@ class BasisStatus:
     FREE = 4
 
 
-@dataclass
 class BasisSnapshot:
     """Lightweight basis snapshot for warm-starting child nodes in Branch-and-Cut."""
 
-    basis: np.ndarray
-    var_status: np.ndarray
-    num_rows: int
+    __slots__ = ("basis", "var_status", "num_rows")
 
-    def __init__(self, basis: np.ndarray, var_status: np.ndarray, num_rows: int) -> None:
+    def __init__(self, basis: np.ndarray, var_status: np.ndarray, num_rows: int, copy: bool = True) -> None:
         self.num_rows = int(num_rows)
-        self.basis = np.array(basis[: self.num_rows], dtype=np.int32, copy=True)
-        self.var_status = np.array(var_status, dtype=np.int8, copy=True)
+        if copy:
+            self.basis = np.array(basis[: self.num_rows], dtype=np.int32, copy=True)
+            self.var_status = np.array(var_status, dtype=np.int8, copy=True)
+        else:
+            self.basis = basis
+            self.var_status = var_status
