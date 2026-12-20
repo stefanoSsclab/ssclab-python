@@ -111,9 +111,11 @@ class BranchAndCutSolver:
 
     def _solve_internal(self) -> SolveOutcome:
         # 1. Solve root LP on original model for relaxed_solution and trivial integrality check
+        # Cap the direct unpresolved attempt so a poorly conditioned unpresolved LP never stalls before presolve
+        orig_direct_iter_cap = min(self.config.max_lp_iterations, max(25_000, 10 * self.original_model.num_rows))
         orig_solver = DualSimplexSolver(self.original_model, self.config)
         t_lp = time.perf_counter_ns()
-        orig_root = orig_solver.solve_initial(self.config.max_lp_iterations)
+        orig_root = orig_solver.solve_initial(orig_direct_iter_cap)
         self.stats.lp_time_nanos += time.perf_counter_ns() - t_lp
         self.stats.lp_solves += 1
         self.stats.simplex_iterations += orig_root.iterations
@@ -122,34 +124,35 @@ class BranchAndCutSolver:
             return SolveOutcome(SolutionType.VUOTUM, None, None, self.stats)
         if orig_root.status == LpStatus.UNBOUNDED:
             return SolveOutcome(SolutionType.ILLIMITATUM, None, None, self.stats)
-        if orig_root.status == LpStatus.ITERATION_LIMIT:
+        if orig_root.status == LpStatus.ITERATION_LIMIT and orig_direct_iter_cap == self.config.max_lp_iterations:
             return SolveOutcome(SolutionType.MAX_ITERATIUM, None, None, self.stats)
         if orig_root.status != LpStatus.OPTIMAL or orig_root.primal_values is None:
-            orig_root = self._solve_model_lp_fallback(self.original_model, self.original_model.lb, self.original_model.ub, -math.inf)
+            orig_root = self._solve_model_lp_fallback(
+                self.original_model, self.original_model.lb, self.original_model.ub, -math.inf
+            )
             if orig_root.status == LpStatus.INFEASIBLE:
                 return SolveOutcome(SolutionType.VUOTUM, None, None, self.stats)
             if orig_root.status == LpStatus.UNBOUNDED:
                 return SolveOutcome(SolutionType.ILLIMITATUM, None, None, self.stats)
-            if orig_root.status == LpStatus.ITERATION_LIMIT:
+            if orig_root.status == LpStatus.ITERATION_LIMIT and orig_direct_iter_cap == self.config.max_lp_iterations:
                 return SolveOutcome(SolutionType.MAX_ITERATIUM, None, None, self.stats)
-            if orig_root.status != LpStatus.OPTIMAL or orig_root.primal_values is None:
-                raise SimplexException("Unrecoverable numerical error in root LP relaxation")
 
-        self._relaxed_values = orig_root.primal_values.copy()
-        self.stats.root_relaxed_obj = self.original_model.to_original_objective(orig_root.obj_val)
-        self._polish_solver = orig_solver
-        self._polish_base_snap = orig_root.basis
+        if orig_root.status == LpStatus.OPTIMAL and orig_root.primal_values is not None:
+            self._relaxed_values = orig_root.primal_values.copy()
+            self.stats.root_relaxed_obj = self.original_model.to_original_objective(orig_root.obj_val)
+            self._polish_solver = orig_solver
+            self._polish_base_snap = orig_root.basis
 
-        # Verify feasibility BEFORE snapping
-        if self.original_model.verify_feasibility(self._relaxed_values, self.config):
-            polished = self._polish_fixed_integer_solution(self._relaxed_values)
-            self._incumbent_values = polished if polished is not None else self._relaxed_values.copy()
-            obj = self.original_model.evaluate_original_objective(self._incumbent_values)
-            self._incumbent_internal_obj = self.original_model.to_internal_objective(obj)
-            self.stats.incumbent_obj = obj
-            self.stats.best_bound = obj
-            st = SolutionType.FEASIBLE if self.config.just_take_feasible else SolutionType.OPTIMUM
-            return SolveOutcome(st, self._relaxed_values, self._incumbent_values, self.stats)
+            # Verify feasibility BEFORE snapping
+            if self.original_model.verify_feasibility(self._relaxed_values, self.config):
+                polished = self._polish_fixed_integer_solution(self._relaxed_values)
+                self._incumbent_values = polished if polished is not None else self._relaxed_values.copy()
+                obj = self.original_model.evaluate_original_objective(self._incumbent_values)
+                self._incumbent_internal_obj = self.original_model.to_internal_objective(obj)
+                self.stats.incumbent_obj = obj
+                self.stats.best_bound = obj
+                st = SolutionType.FEASIBLE if self.config.just_take_feasible else SolutionType.OPTIMUM
+                return SolveOutcome(st, self._relaxed_values, self._incumbent_values, self.stats)
 
         if self.stats.lp_solves >= self.config.max_simplexes:
             return SolveOutcome(SolutionType.MAX_NUM_SIMPLEX, self._relaxed_values, None, self.stats)
@@ -225,25 +228,32 @@ class BranchAndCutSolver:
                 st = SolutionType.FEASIBLE if self.config.just_take_feasible else SolutionType.OPTIMUM
                 return SolveOutcome(st, self._relaxed_values, self._incumbent_values, self.stats)
 
-        # 4. Root Cut Loop (with total root-cut cap to keep child LP basis lean)
+        # 4. Root Cut Loop (soft cap 120; dynamically extended up to min(600, m) for sparse cuts while bound improves strongly)
         root_cuts: list[Cut] = []
-        max_total_root_cuts = min(120, max(40, p_model.num_rows // 2))
+        soft_root_cut_cap = min(120, max(40, p_model.num_rows // 2))
+        hard_root_cut_cap = min(600, max(soft_root_cut_cap, p_model.num_rows))
         if self.config.enable_cuts and p_root.basis is not None and p_model.num_rows > 0 and p_model.has_integer_or_binary_vars():
             root_cut_mgr = CutManager(p_model, self.config, self._conflict_graph, self._vub_map, self.stats)
             prev_obj = p_root.obj_val
             stall_count = 0
+            last_round_strong = False
 
             for _round in range(self.config.max_cut_rounds_root):
                 if (
                     p_root.obj_val >= self._global_cutoff - 1e-9
                     or self.stats.lp_solves >= self.config.max_simplexes
-                    or len(root_cuts) >= max_total_root_cuts
+                    or len(root_cuts) >= hard_root_cut_cap
+                    or (len(root_cuts) >= soft_root_cut_cap and not last_round_strong)
                 ):
                     break
                 new_cuts = root_cut_mgr.separate(root_solver, p_root.primal_values, root_lb, root_ub, True)
+                if len(root_cuts) >= soft_root_cut_cap and new_cuts:
+                    # Beyond soft cap, only keep sparse cuts (<= 32 nnz) to keep child LP factorizations fast
+                    new_cuts = [c for c in new_cuts if len(c.cols) <= 32]
                 if not new_cuts:
                     break
-                remaining_cap = max_total_root_cuts - len(root_cuts)
+                active_cap = hard_root_cut_cap if (len(root_cuts) < soft_root_cut_cap or last_round_strong) else soft_root_cut_cap
+                remaining_cap = active_cap - len(root_cuts)
                 if len(new_cuts) > remaining_cap:
                     new_cuts = new_cuts[:remaining_cap]
 
@@ -275,6 +285,9 @@ class BranchAndCutSolver:
                             )
 
                 delta = p_root.obj_val - prev_obj
+                last_round_strong = delta >= 1e-4 * (1.0 + abs(prev_obj))
+                if len(root_cuts) >= soft_root_cut_cap and not last_round_strong:
+                    break
                 if delta < 1e-6 * (1.0 + abs(prev_obj)):
                     stall_count += 1
                     if stall_count >= 2:
@@ -705,9 +718,10 @@ class BranchAndCutSolver:
                         solver.truncate_cuts(base_tree_rows)
                         hot_lu_available = False
 
+                    warm_iter_cap = min(self.config.max_lp_iterations, max(5_000, 10 * solver.num_rows))
                     t_lp = time.perf_counter_ns()
                     res = solver.warm_start_solve(
-                        current.basis, work_lb, work_ub, self.config.max_lp_iterations, hot_lu_available
+                        current.basis, work_lb, work_ub, warm_iter_cap, hot_lu_available
                     )
                     self.stats.lp_time_nanos += time.perf_counter_ns() - t_lp
                     self.stats.lp_solves += 1
@@ -715,14 +729,15 @@ class BranchAndCutSolver:
                     self.stats.nodes_explored += 1
                     local_nodes += 1
 
-                    # Retry once from a clean all-logical basis if warm-start hit numerical trouble
+                    # Retry once from a clean all-logical basis if warm-start hit numerical trouble or Bland stall
                     if (
                         res.status != LpStatus.OPTIMAL
                         and res.status != LpStatus.INFEASIBLE
                         and (current.basis is not None or hot_lu_available)
                     ):
+                        cold_iter_cap = min(self.config.max_lp_iterations, max(10_000, 20 * solver.num_rows))
                         t_lp = time.perf_counter_ns()
-                        res = solver.warm_start_solve(None, work_lb, work_ub, self.config.max_lp_iterations, False)
+                        res = solver.warm_start_solve(None, work_lb, work_ub, cold_iter_cap, False)
                         self.stats.lp_time_nanos += time.perf_counter_ns() - t_lp
                         self.stats.lp_solves += 1
                         self.stats.simplex_iterations += res.iterations

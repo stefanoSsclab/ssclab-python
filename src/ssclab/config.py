@@ -51,7 +51,7 @@ class SolverConfig:
     zero_reduced_cost_tol: float = 1e-9
 
     num_threads: int = 1
-    max_simplexes: int = 10_000_000
+    max_simplexes: int = 1_000_000_000
     max_lp_iterations: int = 10_000_000
     just_take_feasible: bool = False
 
@@ -62,7 +62,7 @@ class SolverConfig:
     enable_rins: bool = True
     enable_root_probing: bool = True
 
-    max_cut_rounds_root: int = 12
+    max_cut_rounds_root: int = 20
     max_cut_rounds_tree: int = 1
     max_cut_depth_tree: int = 4
     max_cuts_per_round_root: int = 30
@@ -104,7 +104,7 @@ class SolverConfig:
         cls,
         epsilons: Epsilons | None = None,
         num_threads: int = 1,
-        max_simplexes: int = 10_000_000,
+        max_simplexes: int = 1_000_000_000,
         max_lp_iterations: int = 10_000_000,
         just_take_feasible: bool = False,
     ) -> SolverConfig:

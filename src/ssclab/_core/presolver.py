@@ -187,7 +187,7 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
     fixed_count = 0
     tighten_count = 0
 
-    for _pass in range(6):
+    for _pass in range(10):
         progress = False
 
         # 1. Integrality & Semicontinuous bound tightening + fixed variable check
@@ -222,6 +222,8 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
                         ub[j] = fu
                         tighten_count += 1
                         progress = True
+                if var_type[j] == VAR_INTEGER and lb[j] >= -1e-9 and ub[j] <= 1.0 + 1e-9:
+                    var_type[j] = VAR_BINARY
 
             if lb[j] > ub[j] + p_tol:
                 stats.presolve_time_nanos += time.perf_counter_ns() - t0
@@ -451,11 +453,17 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
                             tighten_count += 1
                             progress = True
 
-            # Binary coefficient tightening on pure <= rows
-            if math.isinf(r_lhs[i]) and not math.isinf(r_rhs[i]) and inf_max == 0 and max_act > r_rhs[i] + 1e-9:
+            # Binary coefficient tightening (Savelsbergh) on pure <= rows (both a > 0 and Big-M a < 0)
+            if (
+                math.isinf(r_lhs[i])
+                and not math.isinf(r_rhs[i])
+                and inf_max == 0
+                and max_act > r_rhs[i] + 1e-9
+                and abs(max_act) < 1e12
+            ):
                 for k in range(new_len):
                     j = int(cols[k])
-                    if var_type[j] != VAR_BINARY or lb[j] != 0.0 or ub[j] != 1.0:
+                    if var_type[j] != VAR_BINARY or is_semi[j] or lb[j] != 0.0 or ub[j] != 1.0:
                         continue
                     a = float(vals[k])
                     if a > 1e-9 and max_act - a < r_rhs[i] - 1e-7:
@@ -464,7 +472,44 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
                         vals[k] = new_a
                         r_rhs[i] = new_rhs
                         max_act = new_rhs + new_a
+                        tighten_count += 1
                         progress = True
+                    elif a < -1e-9 and max_act + a < r_rhs[i] - 1e-7:
+                        safe_max = max_act + 1e-9 * (1.0 + abs(max_act))
+                        new_a = float(r_rhs[i]) - safe_max
+                        if new_a < -1e-9 and new_a > a + 1e-7:
+                            vals[k] = new_a
+                            tighten_count += 1
+                            progress = True
+
+            # Binary coefficient tightening (Savelsbergh) on pure >= rows (both a < 0 and Big-M a > 0)
+            if (
+                math.isinf(r_rhs[i])
+                and not math.isinf(r_lhs[i])
+                and inf_min == 0
+                and min_act < r_lhs[i] - 1e-9
+                and abs(min_act) < 1e12
+            ):
+                for k in range(new_len):
+                    j = int(cols[k])
+                    if var_type[j] != VAR_BINARY or is_semi[j] or lb[j] != 0.0 or ub[j] != 1.0:
+                        continue
+                    a = float(vals[k])
+                    if a < -1e-9 and min_act - a > r_lhs[i] + 1e-7:
+                        new_a = min_act - float(r_lhs[i])
+                        new_lhs = min_act - a
+                        vals[k] = new_a
+                        r_lhs[i] = new_lhs
+                        min_act = new_lhs + new_a
+                        tighten_count += 1
+                        progress = True
+                    elif a > 1e-9 and min_act + a > r_lhs[i] + 1e-7:
+                        safe_min = min_act - 1e-9 * (1.0 + abs(min_act))
+                        new_a = float(r_lhs[i]) - safe_min
+                        if new_a > 1e-9 and new_a < a - 1e-7:
+                            vals[k] = new_a
+                            tighten_count += 1
+                            progress = True
 
         # 3. Safe dual fixing (single-direction locking for unprotected vars)
         up_locks = np.zeros(n, dtype=np.int32)

@@ -696,6 +696,8 @@ cdef class DualSimplexSolver:
 
         self.lb[var_idx] = new_lb
         self.ub[var_idx] = new_ub
+        self.saved_node_lb[var_idx] = new_lb
+        self.saved_node_ub[var_idx] = new_ub
         if self.var_status[var_idx] != ST_BASIC:
             if (not isinf(new_lb)) and (not isinf(new_ub)) and fabs(new_ub - new_lb) <= self.zero_tol:
                 self.var_status[var_idx] = ST_FIXED
@@ -731,7 +733,7 @@ cdef class DualSimplexSolver:
 
     cdef void extract_tableau_row_c(self, int basic_row_pos, double* alpha_out) noexcept nogil:
         if not self.has_hot_lu:
-            self._refactorize_and_compute_state()
+            self._refactorize_and_compute_state(True)
         memset(self.rho_work, 0, self.m * sizeof(double))
         self.rho_work[basic_row_pos] = 1.0
         self.lu.btran_c(self.rho_work)
@@ -751,15 +753,19 @@ cdef class DualSimplexSolver:
         return out_arr if out_arr is not None else np.asarray(alpha_out)
 
     cdef int _solve_internal_c(self, int max_iter, bint need_refactor, int* total_iter_out) noexcept nogil:
-        cdef int i, total_iter = 0, iter_step = 0, cleanup_iter = 0
+        cdef int i, j, total_iter = 0, iter_step = 0, cleanup_iter = 0
         cdef int p1_status, feas_check, status, p1, rem
         cdef bint any_dual_infeas, still_dual_infeas
+        cdef signed char st
+        cdef double max_pi, ap, d_check_tol
 
         memcpy(self.cost, self.orig_cost, self.total_cols * sizeof(double))
         self.perturbed = False
 
         if need_refactor or (not self.has_hot_lu):
-            self._refactorize_and_compute_state()
+            if not self._refactorize_and_compute_state(True):
+                total_iter_out[0] = 0
+                return LP_NUMERICAL_ERROR
         else:
             self._compute_duals_and_reduced_costs()
             self._compute_basic_values()
@@ -800,7 +806,9 @@ cdef class DualSimplexSolver:
         if self.perturbed and status == LP_OPTIMAL:
             self.perturbed = False
             memcpy(self.cost, self.orig_cost, self.total_cols * sizeof(double))
-            self._refactorize_and_compute_state()
+            if not self._refactorize_and_compute_state(False):
+                total_iter_out[0] = total_iter
+                return LP_NUMERICAL_ERROR
             still_dual_infeas = self._enforce_dual_feasibility_by_flipping()
             if still_dual_infeas:
                 rem = max_iter - total_iter
@@ -826,11 +834,33 @@ cdef class DualSimplexSolver:
             rem = max_iter - total_iter
             if rem < 200:
                 rem = 200
+            if rem > (4 * self.m if 4 * self.m > 500 else 500):
+                rem = 4 * self.m if 4 * self.m > 500 else 500
             status = self._run_dual_loop(rem, True, &cleanup_iter)
             total_iter += cleanup_iter
 
         if status == LP_OPTIMAL:
+            if self.lu.singular:
+                total_iter_out[0] = total_iter
+                return LP_NUMERICAL_ERROR
             self._compute_duals_and_reduced_costs()
+            max_pi = 0.0
+            for i in range(self.m):
+                ap = fabs(self.pi[i])
+                if ap > max_pi:
+                    max_pi = ap
+            for j in range(self.total_cols):
+                st = self.var_status[j]
+                if st == ST_BASIC or st == ST_FIXED:
+                    continue
+                d_check_tol = 1e-4 * (1.0 + fabs(self.orig_cost[j])) + 1e-10 * max_pi
+                if (
+                    (st == ST_AT_LOWER and self.dj[j] < -d_check_tol)
+                    or (st == ST_AT_UPPER and self.dj[j] > d_check_tol)
+                    or (st == ST_FREE and fabs(self.dj[j]) > d_check_tol)
+                ):
+                    total_iter_out[0] = total_iter
+                    return LP_NUMERICAL_ERROR
 
         total_iter_out[0] = total_iter
         return status
@@ -869,18 +899,23 @@ cdef class DualSimplexSolver:
         return any_infeas
 
     cdef int _run_dual_phase_one(self, int max_iter) noexcept nogil:
-        cdef int i, j, iter_out = 0, p1
-        cdef bint f_lb, f_ub
+        cdef int i, j, iter_out = 0, cleanup_iter = 0, p1, rem
+        cdef bint f_lb, f_ub, was_perturbed = self.perturbed
+        cdef signed char st
         cdef double p1_obj
         cdef double* true_lb = <double*>malloc(self.total_cols * sizeof(double))
         cdef double* true_ub = <double*>malloc(self.total_cols * sizeof(double))
-        if true_lb == NULL or true_ub == NULL:
+        cdef double* saved_cost = <double*>malloc(self.total_cols * sizeof(double))
+        if true_lb == NULL or true_ub == NULL or saved_cost == NULL:
             if true_lb != NULL: free(true_lb)
             if true_ub != NULL: free(true_ub)
+            if saved_cost != NULL: free(saved_cost)
             return LP_NUMERICAL_ERROR
 
         memcpy(true_lb, self.lb, self.total_cols * sizeof(double))
         memcpy(true_ub, self.ub, self.total_cols * sizeof(double))
+        memcpy(saved_cost, self.cost, self.total_cols * sizeof(double))
+        self.perturbed = False
 
         for j in range(self.total_cols):
             f_lb = not isinf(true_lb[j])
@@ -907,7 +942,39 @@ cdef class DualSimplexSolver:
                     self.var_status[j] = ST_AT_LOWER if self.dj[j] >= 0.0 else ST_AT_UPPER
 
         self._compute_basic_values()
-        p1 = self._run_dual_loop(max_iter, True, &iter_out)
+        # Allow anti-cycling cost perturbation during Dual Phase 1
+        p1 = self._run_dual_loop(max_iter, False, &iter_out)
+
+        if self.perturbed and p1 == LP_OPTIMAL:
+            memcpy(self.cost, saved_cost, self.total_cols * sizeof(double))
+            self.perturbed = False
+            if not self._refactorize_and_compute_state(False):
+                memcpy(self.cost, saved_cost, self.total_cols * sizeof(double))
+                self.perturbed = was_perturbed
+                memcpy(self.lb, true_lb, self.total_cols * sizeof(double))
+                memcpy(self.ub, true_ub, self.total_cols * sizeof(double))
+                free(true_lb)
+                free(true_ub)
+                free(saved_cost)
+                return LP_NUMERICAL_ERROR
+            for j in range(self.total_cols):
+                st = self.var_status[j]
+                if st == ST_BASIC or st == ST_FIXED:
+                    continue
+                if st == ST_AT_LOWER and self.dj[j] < -self.dual_tol:
+                    self.var_status[j] = ST_AT_UPPER
+                elif st == ST_AT_UPPER and self.dj[j] > self.dual_tol:
+                    self.var_status[j] = ST_AT_LOWER
+            self._compute_basic_values()
+            rem = max_iter - iter_out
+            if rem < 200:
+                rem = 200
+            if rem > (4 * self.m if 4 * self.m > 500 else 500):
+                rem = 4 * self.m if 4 * self.m > 500 else 500
+            p1 = self._run_dual_loop(rem, True, &cleanup_iter)
+
+        memcpy(self.cost, saved_cost, self.total_cols * sizeof(double))
+        self.perturbed = was_perturbed
 
         p1_obj = 0.0
         for i in range(self.m):
@@ -920,6 +987,7 @@ cdef class DualSimplexSolver:
         memcpy(self.ub, true_ub, self.total_cols * sizeof(double))
         free(true_lb)
         free(true_ub)
+        free(saved_cost)
 
         if p1 != LP_OPTIMAL:
             return p1
@@ -955,7 +1023,11 @@ cdef class DualSimplexSolver:
         memcpy(saved_c, self.cost, self.total_cols * sizeof(double))
         memset(self.cost, 0, self.total_cols * sizeof(double))
         self._init_all_logical_basis_c()
-        self._refactorize_and_compute_state()
+        if not self._refactorize_and_compute_state(True):
+            memcpy(self.cost, saved_c, self.total_cols * sizeof(double))
+            free(saved_c)
+            self.has_hot_lu = False
+            return LP_NUMERICAL_ERROR
         st = self._run_dual_loop(max_iter, True, &iter_out)
         memcpy(self.cost, saved_c, self.total_cols * sizeof(double))
         free(saved_c)
@@ -963,10 +1035,10 @@ cdef class DualSimplexSolver:
         return st
 
     cdef int _run_dual_loop(self, int max_iter, bint disable_perturbation, int* iter_out) noexcept nogil:
-        cdef int it = 0, degen_count = 0, i, j, k, idx, col, leave_row
+        cdef int it = 0, degen_count = 0, perturb_level = 0, i, j, k, idx, col, leave_row, best_bland_col, min_col
         cdef int cand_count, num_flips, enter_idx, enter_col, leave_col, f_col, ghost_rejections
         cdef signed char st
-        cdef bint recheck_infeas, can_flip, ftran_ineligible
+        cdef bint recheck_infeas, can_flip, ftran_ineligible, use_bland
         cdef double p_tol = self.primal_tol
         cdef double d_tol = self.dual_tol
         cdef double piv_tol = self.pivot_tol
@@ -977,9 +1049,12 @@ cdef class DualSimplexSolver:
         cdef double enter_old_val, enter_new_val, dual_shift, w_leave, inv_piv, inv_piv_sq, di, ratio, nw
 
         while it < max_iter:
-            # 1. DSE pricing
+            use_bland = (disable_perturbation and degen_count >= 40) or (perturb_level >= 3 and degen_count >= 80)
+
+            # 1. Pricing: DSE normally, or exact Bland's rule on persistent unperturbed degeneracy
             leave_row = -1
             best_score = 0.0
+            best_bland_col = 2147483647
             leave_infeas = 0.0
             leave_delta = 0.0
 
@@ -997,19 +1072,28 @@ cdef class DualSimplexSolver:
                     infeas = val - hi
                     delta = -1.0
                 if infeas > 0.0:
-                    w = self.dse_weight[i]
-                    if w < 1e-6:
-                        w = 1e-6
-                    score = (infeas * infeas) / w
-                    if score > best_score:
-                        best_score = score
-                        leave_row = i
-                        leave_infeas = infeas
-                        leave_delta = delta
+                    if use_bland:
+                        if col < best_bland_col:
+                            best_bland_col = col
+                            leave_row = i
+                            leave_infeas = infeas
+                            leave_delta = delta
+                    else:
+                        w = self.dse_weight[i]
+                        if w < 1e-6:
+                            w = 1e-6
+                        score = (infeas * infeas) / w
+                        if score > best_score:
+                            best_score = score
+                            leave_row = i
+                            leave_infeas = infeas
+                            leave_delta = delta
 
             if leave_row < 0:
                 if self.lu.eta_count > 0:
-                    self._refactorize_and_compute_state()
+                    if not self._refactorize_and_compute_state(False):
+                        iter_out[0] = it
+                        return LP_NUMERICAL_ERROR
                     recheck_infeas = False
                     for i in range(self.m):
                         col = self.basis[i]
@@ -1075,65 +1159,85 @@ cdef class DualSimplexSolver:
 
                 if cand_count == 0:
                     if self.lu.eta_count > 0:
-                        self._refactorize_and_compute_state()
+                        if not self._refactorize_and_compute_state(False):
+                            iter_out[0] = it
+                            return LP_NUMERICAL_ERROR
                         cand_count = -1
                         break
                     iter_out[0] = it
+                    if self.lu.singular or ghost_rejections > 0 or self._has_tiny_eligible_pivot(leave_delta, p_tol, piv_tol):
+                        return LP_NUMERICAL_ERROR
                     return LP_INFEASIBLE
 
-                # 4. BFRT + Harris two-pass selection
+                # 4. BFRT + Harris two-pass selection (or Bland's rule on persistent degeneracy)
                 self._sort_candidates_by_ratio(cand_count)
 
                 remaining_infeas = leave_infeas
                 num_flips = 0
                 theta_stop = self.cand_ratio[self.cand_order[0]]
 
-                for k in range(cand_count):
-                    idx = self.cand_order[k]
-                    col = self.cand_col[idx]
-                    theta_stop = self.cand_ratio[idx]
+                if use_bland:
+                    enter_idx = self.cand_order[0]
+                    min_col = self.cand_col[enter_idx]
+                    for k in range(1, cand_count):
+                        idx = self.cand_order[k]
+                        if self.cand_ratio[idx] <= theta_stop + 1e-12:
+                            if self.cand_col[idx] < min_col:
+                                min_col = self.cand_col[idx]
+                                enter_idx = idx
+                        else:
+                            break
+                else:
+                    for k in range(cand_count):
+                        idx = self.cand_order[k]
+                        col = self.cand_col[idx]
+                        theta_stop = self.cand_ratio[idx]
 
-                    can_flip = (
-                        self.var_status[col] != ST_FREE
-                        and (not isinf(self.lb[col]))
-                        and (not isinf(self.ub[col]))
-                        and num_flips < 20
-                    )
-                    if can_flip:
-                        rng = self.ub[col] - self.lb[col]
-                        slope_red = self.cand_abs_alpha[idx] * rng
-                        if remaining_infeas - slope_red > p_tol:
-                            remaining_infeas -= slope_red
-                            num_flips += 1
-                            continue
-                    break
-
-                if num_flips >= cand_count:
-                    if self.lu.eta_count > 0:
-                        self._refactorize_and_compute_state()
-                        cand_count = -1
+                        can_flip = (
+                            self.var_status[col] != ST_FREE
+                            and (not isinf(self.lb[col]))
+                            and (not isinf(self.ub[col]))
+                            and num_flips < 20
+                        )
+                        if can_flip:
+                            rng = self.ub[col] - self.lb[col]
+                            slope_red = self.cand_abs_alpha[idx] * rng
+                            if remaining_infeas - slope_red > p_tol:
+                                remaining_infeas -= slope_red
+                                num_flips += 1
+                                continue
                         break
-                    iter_out[0] = it
-                    return LP_INFEASIBLE
 
-                enter_idx = self.cand_order[num_flips]
-                best_abs_alpha = self.cand_abs_alpha[enter_idx]
-                for k in range(num_flips + 1, cand_count):
-                    idx = self.cand_order[k]
-                    col = self.cand_col[idx]
-                    if self.var_status[col] == ST_FREE:
-                        d_abs = 0.0
-                    elif self.var_status[col] == ST_AT_LOWER:
-                        d_abs = self.dj[col]
-                    else:
-                        d_abs = -self.dj[col]
-                    relaxed_ratio = ((d_abs - d_tol) if (d_abs - d_tol) > 0.0 else 0.0) / self.cand_abs_alpha[idx]
-                    if relaxed_ratio <= theta_stop + 1e-12:
-                        if self.cand_abs_alpha[idx] > best_abs_alpha:
-                            best_abs_alpha = self.cand_abs_alpha[idx]
-                            enter_idx = idx
-                    elif self.cand_ratio[idx] > theta_stop + d_tol / piv_tol:
-                        break
+                    if num_flips >= cand_count:
+                        if self.lu.eta_count > 0:
+                            if not self._refactorize_and_compute_state(False):
+                                iter_out[0] = it
+                                return LP_NUMERICAL_ERROR
+                            cand_count = -1
+                            break
+                        iter_out[0] = it
+                        if self.lu.singular or ghost_rejections > 0 or self._has_tiny_eligible_pivot(leave_delta, p_tol, piv_tol):
+                            return LP_NUMERICAL_ERROR
+                        return LP_INFEASIBLE
+
+                    enter_idx = self.cand_order[num_flips]
+                    best_abs_alpha = self.cand_abs_alpha[enter_idx]
+                    for k in range(num_flips + 1, cand_count):
+                        idx = self.cand_order[k]
+                        col = self.cand_col[idx]
+                        if self.var_status[col] == ST_FREE:
+                            d_abs = 0.0
+                        elif self.var_status[col] == ST_AT_LOWER:
+                            d_abs = self.dj[col]
+                        else:
+                            d_abs = -self.dj[col]
+                        relaxed_ratio = ((d_abs - d_tol) if (d_abs - d_tol) > 0.0 else 0.0) / self.cand_abs_alpha[idx]
+                        if relaxed_ratio <= theta_stop + 1e-12:
+                            if self.cand_abs_alpha[idx] > best_abs_alpha:
+                                best_abs_alpha = self.cand_abs_alpha[idx]
+                                enter_idx = idx
+                        elif self.cand_ratio[idx] > theta_stop + d_tol / piv_tol:
+                            break
 
                 enter_col = self.cand_col[enter_idx]
                 pivot_alpha = self.alpha_work[enter_col]
@@ -1157,7 +1261,9 @@ cdef class DualSimplexSolver:
                 )
                 if ftran_ineligible or fabs(pivot_ftran - pivot_alpha) > piv_tol_rel:
                     if self.lu.eta_count > 0:
-                        self._refactorize_and_compute_state()
+                        if not self._refactorize_and_compute_state(False):
+                            iter_out[0] = it
+                            return LP_NUMERICAL_ERROR
                         cand_count = -1
                         break
                     if ftran_ineligible:
@@ -1256,32 +1362,47 @@ cdef class DualSimplexSolver:
             # Record eta update
             self.lu.update_c(leave_row, self.ftran_work, pivot_ftran)
 
-            # Degeneracy detection and cost perturbation
-            if theta <= 1e-13 and num_flips == 0:
+            # Degeneracy detection (any zero dual step theta <= 1e-13, including BFRT zero-step flips)
+            if theta <= 1e-13:
                 degen_count += 1
-                if (not disable_perturbation) and (not self.perturbed) and degen_count >= 25:
-                    self._apply_cost_perturbation()
-                    degen_count = 0
+                if not disable_perturbation:
+                    if perturb_level == 0 and degen_count >= 25:
+                        self._apply_cost_perturbation(1e-7, 1)
+                        perturb_level = 1
+                        degen_count = 0
+                    elif perturb_level == 1 and degen_count >= 60:
+                        self._apply_cost_perturbation(1e-6, 2)
+                        perturb_level = 2
+                        degen_count = 0
+                    elif perturb_level == 2 and degen_count >= 100:
+                        self._apply_cost_perturbation(1e-5, 3)
+                        perturb_level = 3
+                        degen_count = 0
             else:
                 degen_count = 0
 
             it += 1
             if self.lu.needs_refactor_c():
-                self._refactorize_and_compute_state()
+                if not self._refactorize_and_compute_state(False):
+                    iter_out[0] = it
+                    return LP_NUMERICAL_ERROR
 
         iter_out[0] = it
         return LP_ITERATION_LIMIT
 
-    cdef void _apply_cost_perturbation(self) noexcept nogil:
+    cdef void _apply_cost_perturbation(self, double base_scale, int seed) noexcept nogil:
         cdef int j
+        cdef unsigned int h
         cdef signed char st
-        cdef double mag
+        cdef double jitter, mag
         self.perturbed = True
         for j in range(self.total_cols):
             st = self.var_status[j]
             if st == ST_BASIC or st == ST_FIXED or st == ST_FREE:
                 continue
-            mag = 1e-7 * (1.0 + fabs(self.orig_cost[j])) * (1.0 + 0.001 * ((j * 17) % 100))
+            h = (<unsigned int>(j + 1) * 2654435761U + <unsigned int>seed * 1013904223U) & 0xFFFFU
+            jitter = 0.5 + (<double>h / 65535.0)
+            mag = base_scale * (1.0 + fabs(self.cost[j])) * jitter
             if st == ST_AT_LOWER:
                 self.cost[j] += mag
                 self.dj[j] += mag
@@ -1343,18 +1464,62 @@ cdef class DualSimplexSolver:
             j += 1
             k += 1
 
-    cdef void _refactorize_and_compute_state(self) noexcept nogil:
+    cdef bint _has_tiny_eligible_pivot(self, double leave_delta, double p_tol, double piv_tol) noexcept nogil:
+        cdef int j
+        cdef signed char st
+        cdef double max_alpha = 0.0, aa, noise_floor, s, abs_s
+        for j in range(self.total_cols):
+            aa = fabs(self.alpha_work[j])
+            if aa > max_alpha:
+                max_alpha = aa
+        noise_floor = 1e-12 * max_alpha
+        if noise_floor < 1e-12:
+            noise_floor = 1e-12
+        if noise_floor >= piv_tol:
+            return False
+        for j in range(self.total_cols):
+            st = self.var_status[j]
+            if st == ST_BASIC or st == ST_FIXED:
+                continue
+            s = leave_delta * self.alpha_work[j]
+            abs_s = 0.0
+            if st == ST_AT_LOWER and s < -noise_floor and s >= -piv_tol:
+                abs_s = -s
+            elif st == ST_AT_UPPER and s > noise_floor and s <= piv_tol:
+                abs_s = s
+            elif st == ST_FREE and fabs(s) > noise_floor and fabs(s) <= piv_tol:
+                return True
+            if abs_s > 0.0:
+                if isinf(self.lb[j]) or isinf(self.ub[j]):
+                    return True
+                if abs_s * (self.ub[j] - self.lb[j]) > p_tol:
+                    return True
+        return False
+
+    cdef bint _refactorize_and_compute_state(self, bint allow_repair) noexcept nogil:
         cdef int i
         cdef bint ok = self.lu.factorize_c(self.matrix, self.basis, self.m)
         if not ok:
+            if not allow_repair:
+                self.has_hot_lu = False
+                return False
             self._repair_singular_basis()
-            self.lu.factorize_c(self.matrix, self.basis, self.m)
+            ok = self.lu.factorize_c(self.matrix, self.basis, self.m)
+            if not ok:
+                self._init_all_logical_basis_c()
+                ok = self.lu.factorize_c(self.matrix, self.basis, self.m)
+                if not ok:
+                    self.has_hot_lu = False
+                    return False
         self.has_hot_lu = not self.lu.singular
+        if not self.has_hot_lu:
+            return False
         self._compute_duals_and_reduced_costs()
         self._compute_basic_values()
         for i in range(self.m):
             if self.dse_weight[i] < 1e-4 or isnan(self.dse_weight[i]) or isinf(self.dse_weight[i]):
                 self.dse_weight[i] = 1.0
+        return True
 
     cdef void _repair_singular_basis(self) noexcept nogil:
         cdef int i, s, pos, old_col, next_row, sing_cnt = self.lu.singular_count

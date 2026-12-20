@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from enum import Enum
+import logging
 import math
+import os
 from pathlib import Path
 import time
 from typing import Any, Iterable, Sequence, overload
@@ -34,9 +36,20 @@ from .types import (
 )
 
 
+_logger = logging.getLogger("ssclab")
+
+MAX_PLATFORM_THREADS = 16
+MAX_AUTO_THREADS_PYTHON = 8
+
+
+def _platform_max_threads() -> int:
+    return max(1, min(os.cpu_count() or 1, MAX_PLATFORM_THREADS))
+
+
 class MILPThreadsNumber(Enum):
     """Predefined thread-count presets for parallel Branch-and-Cut (matching Java MILPThreadsNumber)."""
 
+    AUTO = 0
     N_1 = 1
     N_2 = 2
     N_4 = 4
@@ -53,6 +66,8 @@ class MILPThreadsNumber(Enum):
 
     @property
     def threads(self) -> int:
+        if self is MILPThreadsNumber.AUTO:
+            return max(1, min(os.cpu_count() or 1, MAX_AUTO_THREADS_PYTHON))
         return int(self.value)
 
 
@@ -142,10 +157,10 @@ class MILP:
         problem.configure_semicont()
         self._original_problem: PLProblem = problem
         self._epsilons: Epsilons = Epsilons()
-        self._num_max_simplex: int = 10_000_000
+        self._num_max_simplex: int = 1_000_000_000
         self._num_max_iteration: int = 10_000_000
         self._just_take_feasible_solution: bool = False
-        self._num_threads: int = 1
+        self._num_threads: int = MILPThreadsNumber.AUTO.threads
         self._meta: dict[str, Any] = {}
         self._title: str | None = None
 
@@ -300,9 +315,26 @@ class MILP:
                 return True
         return self._original_problem.has_sos_groups
 
+    def _resolve_effective_threads(self) -> int:
+        requested = self._num_threads
+        available_cpus = os.cpu_count() or 1
+        platform_max = _platform_max_threads()
+        if requested > platform_max:
+            _logger.warning(
+                "Requested %d threads, but on this platform (available CPUs: %d, engine cap: %d) "
+                "at most %d threads will be used.",
+                requested,
+                available_cpus,
+                MAX_PLATFORM_THREADS,
+                platform_max,
+            )
+            return platform_max
+        return max(1, requested)
+
     def resolve(self) -> SolutionType:
         """Solve the MILP problem via Branch-and-Cut and return SolutionType."""
-        self._meta["threads"] = self._num_threads
+        effective_threads = self._resolve_effective_threads()
+        self._meta["threads"] = effective_threads
         self._meta["cepsilon"] = (
             self._epsilons.cepsilon.name
             if isinstance(self._epsilons.cepsilon, Epsilon)
@@ -322,7 +354,7 @@ class MILP:
         canonical_model = self._original_problem.to_mip_model(is_milp=True)
         config = SolverConfig.from_epsilons(
             epsilons=self._epsilons,
-            num_threads=self._num_threads,
+            num_threads=effective_threads,
             max_simplexes=self._num_max_simplex,
             max_lp_iterations=self._num_max_iteration,
             just_take_feasible=self._just_take_feasible_solution,

@@ -127,7 +127,7 @@ class LP:
         self._target: GoalType = problem.goal_type
         self._epsilons: Epsilons = Epsilons()
         self._meta: dict[str, Any] = {}
-        self._num_max_iteration: int = 100_000_000
+        self._num_max_iteration: int = 20_000_000
         self._just_take_feasible_solution: bool = False
         self._type_solution: SolutionType | None = None
         self._solution: Solution | None = None
