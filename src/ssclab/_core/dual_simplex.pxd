@@ -100,7 +100,6 @@ cdef class DualSimplexSolver:
     cdef void _apply_cost_perturbation(self, double base_scale, int seed) noexcept nogil
     cdef void _sort_candidates_by_ratio(self, int count) noexcept nogil
     cdef void _merge_sort_candidates(self, int start, int end) noexcept nogil
-    cdef bint _has_tiny_eligible_pivot(self, double leave_delta, double p_tol, double piv_tol) noexcept nogil
     cdef bint _refactorize_and_compute_state(self, bint allow_repair) noexcept nogil
     cdef void _repair_singular_basis(self) noexcept nogil
     cdef void _compute_duals_and_reduced_costs(self) noexcept nogil

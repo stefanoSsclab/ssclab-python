@@ -1165,7 +1165,7 @@ cdef class DualSimplexSolver:
                         cand_count = -1
                         break
                     iter_out[0] = it
-                    if self.lu.singular or ghost_rejections > 0 or self._has_tiny_eligible_pivot(leave_delta, p_tol, piv_tol):
+                    if self.lu.singular or ghost_rejections > 0:
                         return LP_NUMERICAL_ERROR
                     return LP_INFEASIBLE
 
@@ -1216,7 +1216,7 @@ cdef class DualSimplexSolver:
                             cand_count = -1
                             break
                         iter_out[0] = it
-                        if self.lu.singular or ghost_rejections > 0 or self._has_tiny_eligible_pivot(leave_delta, p_tol, piv_tol):
+                        if self.lu.singular or ghost_rejections > 0:
                             return LP_NUMERICAL_ERROR
                         return LP_INFEASIBLE
 
@@ -1463,38 +1463,6 @@ cdef class DualSimplexSolver:
             self.cand_order[k] = self.tmp_sort_order[j]
             j += 1
             k += 1
-
-    cdef bint _has_tiny_eligible_pivot(self, double leave_delta, double p_tol, double piv_tol) noexcept nogil:
-        cdef int j
-        cdef signed char st
-        cdef double max_alpha = 0.0, aa, noise_floor, s, abs_s
-        for j in range(self.total_cols):
-            aa = fabs(self.alpha_work[j])
-            if aa > max_alpha:
-                max_alpha = aa
-        noise_floor = 1e-12 * max_alpha
-        if noise_floor < 1e-12:
-            noise_floor = 1e-12
-        if noise_floor >= piv_tol:
-            return False
-        for j in range(self.total_cols):
-            st = self.var_status[j]
-            if st == ST_BASIC or st == ST_FIXED:
-                continue
-            s = leave_delta * self.alpha_work[j]
-            abs_s = 0.0
-            if st == ST_AT_LOWER and s < -noise_floor and s >= -piv_tol:
-                abs_s = -s
-            elif st == ST_AT_UPPER and s > noise_floor and s <= piv_tol:
-                abs_s = s
-            elif st == ST_FREE and fabs(s) > noise_floor and fabs(s) <= piv_tol:
-                return True
-            if abs_s > 0.0:
-                if isinf(self.lb[j]) or isinf(self.ub[j]):
-                    return True
-                if abs_s * (self.ub[j] - self.lb[j]) > p_tol:
-                    return True
-        return False
 
     cdef bint _refactorize_and_compute_state(self, bint allow_repair) noexcept nogil:
         cdef int i
