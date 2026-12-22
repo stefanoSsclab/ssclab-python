@@ -645,7 +645,7 @@ cdef class DualSimplexSolver:
             status_code = self._solve_internal_c(max_iter, True, &total_iter)
         return self._build_lp_result(status_code, total_iter)
 
-    def truncate_cuts(self, int target_m) -> None:
+    cdef void truncate_cuts_c(self, int target_m) noexcept nogil:
         cdef int i, j, col
         cdef unsigned char* used = NULL
         if target_m < self.base_m or target_m >= self.m:
@@ -658,20 +658,201 @@ cdef class DualSimplexSolver:
         if used == NULL:
             self._init_all_logical_basis_c()
             return
-        try:
+        for i in range(self.m):
+            col = self.basis[i]
+            if col >= self.total_cols or used[col]:
+                free(used)
+                self._init_all_logical_basis_c()
+                return
+            used[col] = 1
+        for j in range(self.total_cols):
+            self.var_status[j] = self._choose_initial_nonbasic_status(j, self.orig_cost[j])
+        for i in range(self.m):
+            self.var_status[self.basis[i]] = ST_BASIC
+        self.has_hot_lu = False
+        free(used)
+
+    def truncate_cuts(self, int target_m) -> None:
+        with nogil:
+            self.truncate_cuts_c(target_m)
+
+    cdef int warm_start_solve_c(
+        self,
+        const int* snap_basis,
+        const signed char* snap_status,
+        int snap_m,
+        const double* node_lb,
+        const double* node_ub,
+        int max_iter,
+        bint reuse_hot_lu,
+        double* out_obj,
+        double* out_x,
+        double* out_rc,
+        int* out_iters,
+    ) noexcept nogil:
+        cdef int i, j, col, total_iter = 0, status_code
+        cdef bint same_basis = False, need_refactor
+        cdef double obj
+
+        if snap_basis != NULL and snap_m != self.m:
+            if self.base_m <= snap_m < self.m:
+                self.truncate_cuts_c(snap_m)
+            else:
+                snap_basis = NULL
+                snap_status = NULL
+
+        if self.n > 0:
+            memcpy(self.lb, node_lb, self.n * sizeof(double))
+            memcpy(self.ub, node_ub, self.n * sizeof(double))
+            memcpy(self.saved_node_lb, node_lb, self.n * sizeof(double))
+            memcpy(self.saved_node_ub, node_ub, self.n * sizeof(double))
+            for j in range(self.n):
+                if self.lb[j] > self.ub[j] + self.primal_tol:
+                    out_iters[0] = 0
+                    out_obj[0] = INFINITY
+                    return LP_INFEASIBLE
+
+        if snap_basis != NULL and snap_status != NULL:
+            same_basis = self.has_hot_lu and (not self.lu.needs_refactor_c())
+            if same_basis:
+                for i in range(self.m):
+                    if self.basis[i] != snap_basis[i]:
+                        same_basis = False
+                        break
+            if self.m > 0:
+                memcpy(self.basis, snap_basis, self.m * sizeof(int))
+            if self.total_cols > 0:
+                memcpy(self.var_status, snap_status, self.total_cols * sizeof(signed char))
+            for j in range(self.total_cols):
+                if self.var_status[j] != ST_BASIC:
+                    if (not isinf(self.lb[j])) and (not isinf(self.ub[j])) and fabs(self.ub[j] - self.lb[j]) <= self.zero_tol:
+                        self.var_status[j] = ST_FIXED
+                    elif self.var_status[j] == ST_FIXED and fabs(self.ub[j] - self.lb[j]) > self.zero_tol:
+                        if not isinf(self.lb[j]):
+                            self.var_status[j] = ST_AT_LOWER
+                        elif not isinf(self.ub[j]):
+                            self.var_status[j] = ST_AT_UPPER
+                        else:
+                            self.var_status[j] = ST_FREE
+                    elif self.var_status[j] == ST_AT_LOWER and isinf(self.lb[j]):
+                        self.var_status[j] = ST_AT_UPPER if not isinf(self.ub[j]) else ST_FREE
+                    elif self.var_status[j] == ST_AT_UPPER and isinf(self.ub[j]):
+                        self.var_status[j] = ST_AT_LOWER if not isinf(self.lb[j]) else ST_FREE
+        else:
+            self._init_all_logical_basis_c()
+
+        need_refactor = not (reuse_hot_lu and same_basis)
+        status_code = self._solve_internal_c(max_iter, need_refactor, &total_iter)
+        out_iters[0] = total_iter
+
+        if status_code == LP_OPTIMAL:
+            if out_x != NULL and self.n > 0:
+                for j in range(self.n):
+                    out_x[j] = self._get_nonbasic_or_zero(j)
+                for i in range(self.m):
+                    col = self.basis[i]
+                    if col < self.n:
+                        out_x[col] = self.xB[i]
+                obj = self.obj_offset
+                for j in range(self.n):
+                    obj += self.orig_cost[j] * out_x[j]
+                out_obj[0] = obj
+            else:
+                out_obj[0] = self.obj_offset
+            if out_rc != NULL and self.n > 0:
+                memcpy(out_rc, self.dj, self.n * sizeof(double))
+        elif status_code == LP_INFEASIBLE:
+            out_obj[0] = INFINITY
+        elif status_code == LP_UNBOUNDED:
+            out_obj[0] = -INFINITY
+        else:
+            out_obj[0] = NAN
+
+        return status_code
+
+    cdef int strong_branch_probe_c(
+        self,
+        int var_idx,
+        double new_lb,
+        double new_ub,
+        int iter_limit,
+        double* out_obj,
+        int* out_iters,
+    ) noexcept nogil:
+        cdef int i, j, col, total_iter = 0, status_code
+        cdef bint was_hot, basis_changed = False
+        cdef double obj, xv
+
+        if new_lb > new_ub + self.primal_tol:
+            out_iters[0] = 0
+            out_obj[0] = INFINITY
+            return LP_INFEASIBLE
+
+        if self._ensure_sb_buffers() != 0:
+            out_iters[0] = 0
+            out_obj[0] = NAN
+            return LP_NUMERICAL_ERROR
+
+        memcpy(self.sb_saved_basis, self.basis, self.m * sizeof(int))
+        memcpy(self.sb_saved_status, self.var_status, self.total_cols * sizeof(signed char))
+        memcpy(self.sb_saved_dse, self.dse_weight, self.m * sizeof(double))
+        memcpy(self.sb_saved_pi, self.pi, self.m * sizeof(double))
+        memcpy(self.sb_saved_dj, self.dj, self.total_cols * sizeof(double))
+        memcpy(self.sb_saved_xb, self.xB, self.m * sizeof(double))
+        if self.n > 0:
+            memcpy(self.sb_saved_lb, self.lb, self.n * sizeof(double))
+            memcpy(self.sb_saved_ub, self.ub, self.n * sizeof(double))
+        was_hot = self.has_hot_lu
+
+        self.lb[var_idx] = new_lb
+        self.ub[var_idx] = new_ub
+        self.saved_node_lb[var_idx] = new_lb
+        self.saved_node_ub[var_idx] = new_ub
+        if self.var_status[var_idx] != ST_BASIC:
+            if (not isinf(new_lb)) and (not isinf(new_ub)) and fabs(new_ub - new_lb) <= self.zero_tol:
+                self.var_status[var_idx] = ST_FIXED
+            elif self.var_status[var_idx] == ST_AT_LOWER and isinf(new_lb):
+                self.var_status[var_idx] = ST_AT_UPPER
+            elif self.var_status[var_idx] == ST_AT_UPPER and isinf(new_ub):
+                self.var_status[var_idx] = ST_AT_LOWER
+
+        status_code = self._solve_internal_c(iter_limit, not self.has_hot_lu, &total_iter)
+        out_iters[0] = total_iter
+
+        if status_code == LP_OPTIMAL:
+            obj = self.obj_offset
+            for j in range(self.n):
+                if self.var_status[j] != ST_BASIC:
+                    obj += self.orig_cost[j] * self._get_nonbasic_or_zero(j)
             for i in range(self.m):
                 col = self.basis[i]
-                if col >= self.total_cols or used[col]:
-                    self._init_all_logical_basis_c()
-                    return
-                used[col] = 1
-            for j in range(self.total_cols):
-                self.var_status[j] = self._choose_initial_nonbasic_status(j, self.orig_cost[j])
-            for i in range(self.m):
-                self.var_status[self.basis[i]] = ST_BASIC
+                if col < self.n:
+                    obj += self.orig_cost[col] * self.xB[i]
+            out_obj[0] = obj
+        elif status_code == LP_INFEASIBLE:
+            out_obj[0] = INFINITY
+        else:
+            out_obj[0] = NAN
+
+        # Restore exact previous state
+        for i in range(self.m):
+            if self.basis[i] != self.sb_saved_basis[i]:
+                basis_changed = True
+                break
+        memcpy(self.basis, self.sb_saved_basis, self.m * sizeof(int))
+        memcpy(self.var_status, self.sb_saved_status, self.total_cols * sizeof(signed char))
+        memcpy(self.dse_weight, self.sb_saved_dse, self.m * sizeof(double))
+        memcpy(self.pi, self.sb_saved_pi, self.m * sizeof(double))
+        memcpy(self.dj, self.sb_saved_dj, self.total_cols * sizeof(double))
+        memcpy(self.xB, self.sb_saved_xb, self.m * sizeof(double))
+        if self.n > 0:
+            memcpy(self.lb, self.sb_saved_lb, self.n * sizeof(double))
+            memcpy(self.ub, self.sb_saved_ub, self.n * sizeof(double))
+            memcpy(self.saved_node_lb, self.sb_saved_lb, self.n * sizeof(double))
+            memcpy(self.saved_node_ub, self.sb_saved_ub, self.n * sizeof(double))
+        if basis_changed or (not was_hot) or self.lu.eta_count > 0:
             self.has_hot_lu = False
-        finally:
-            free(used)
+        return status_code
 
     def strong_branch_probe(self, int var_idx, double new_lb, double new_ub, int iter_limit):
         cdef int i, total_iter = 0, status_code

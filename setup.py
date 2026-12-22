@@ -4,6 +4,7 @@ import numpy as np
 import sys
 
 extra_compile_args = ["/O2"] if sys.platform == "win32" else ["-O3"]
+cpp17_compile_args = ["/O2", "/std:c++17", "/EHsc"] if sys.platform == "win32" else ["-O3", "-std=c++17"]
 numpy_includes = [np.get_include()]
 numpy_macros = [("NPY_NO_DEPRECATED_API", "NPY_1_7_API_VERSION")]
 
@@ -39,6 +40,14 @@ extensions = [
         include_dirs=numpy_includes,
         define_macros=numpy_macros,
         extra_compile_args=extra_compile_args,
+    ),
+    Extension(
+        name="ssclab._core._native_bc",
+        sources=["src/ssclab/_core/_native_bc.pyx"],
+        language="c++",
+        include_dirs=numpy_includes + ["src/ssclab/_core"],
+        define_macros=numpy_macros,
+        extra_compile_args=cpp17_compile_args,
     ),
 ]
 

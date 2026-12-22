@@ -21,7 +21,8 @@ from ssclab._core._milp_kernels import (
     is_discrete_feasible_fast,
     materialize_bounds_fast,
 )
-from ssclab._core.branching import BranchAction, BranchDecision, select_branch
+from ssclab._core._native_bc import NativeBCTree
+from ssclab._core.branching import BranchAction, BranchDecision, _check_sos_branch, select_branch
 from ssclab._core.cut_manager import Cut, CutManager
 from ssclab._core.dual_simplex import DualSimplexSolver, LpResult, LpStatus
 from ssclab._core.heuristics import try_diving, try_feasibility_pump, try_rins, try_rounding
@@ -85,6 +86,7 @@ class BranchAndCutSolver:
         self._vub_map: dict[int, VubInfo] = {}
         self._pseudo_costs: PseudoCostTable | None = None
         self._queue: NodeQueue | None = None
+        self._native_tree: NativeBCTree | None = None
         self._pure_integer_objective: bool = False
         self._prop_rows_limit: int = 0
         self._prop_csc: tuple[np.ndarray, np.ndarray] | None = None
@@ -438,31 +440,38 @@ class BranchAndCutSolver:
                 return SolveOutcome(SolutionType.OPTIMUM, self._relaxed_values, self._incumbent_values, self.stats)
             return SolveOutcome(SolutionType.VUOTUM, self._relaxed_values, None, self.stats)
 
-        if root_dec.action == BranchAction.RESOLVE_TIGHTENED:
-            b_root = (
-                BoundDelta(None, root_dec.var_idx, root_dec.down_bound, root_dec.up_bound)
-                if root_dec.var_idx >= 0
-                else None
-            )
-            self._queue.push(SearchNode(b_root, root_snap, p_root.obj_val, p_root.obj_val, 0, -1, False, 0.0))
-        else:
-            c1, c2 = self._build_children(
-                root_dec, None, root_lb, root_ub, root_snap, root_snap, p_root.obj_val, 0
-            )
-            if c1 is not None:
-                self._queue.push(c1)
-            if c2 is not None:
-                self._queue.push(c2)
+        native_tree = NativeBCTree(self._tree_model, self.original_model, self._post_map, self.config)
+        self._native_tree = native_tree
+        native_tree.init_pseudo_costs(self._pseudo_costs)
+        native_tree.init_stats(self.stats)
+        if self._incumbent_values is not None:
+            native_tree.update_cutoff(self._global_cutoff)
 
-        # 6. Branch-and-Cut search (single-threaded or parallel worker pool)
+        if root_dec.action == BranchAction.RESOLVE_TIGHTENED:
+            deltas = (
+                [(root_dec.var_idx, root_dec.down_bound, root_dec.up_bound)]
+                if root_dec.var_idx >= 0
+                else []
+            )
+            native_tree.push_initial_node(deltas, root_snap, p_root.obj_val, p_root.obj_val, 0, -1, False, 0.0)
+        else:
+            self._push_root_decision_native(native_tree, root_dec, root_lb, root_ub, root_snap, p_root.obj_val)
+
+        # 6. Branch-and-Cut search in native C++17 nogil engine (single-threaded or parallel worker pool)
         if self.config.num_threads <= 1:
-            self._run_worker_loop()
+            self._run_native_worker()
         else:
             workers = min(self.config.num_threads, 64)
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = [pool.submit(self._worker_entry) for _ in range(workers)]
                 for fut in futures:
                     fut.result()
+
+        native_tree.sync_stats_to(self.stats)
+        self._hit_max_simplex = native_tree.hit_max_simplex()
+        native_unres = native_tree.get_min_unresolved_bound()
+        if native_unres < self._min_unresolved_bound:
+            self._min_unresolved_bound = native_unres
 
         if self._hit_max_simplex:
             return SolveOutcome(SolutionType.MAX_NUM_SIMPLEX, self._relaxed_values, self._incumbent_values, self.stats)
@@ -486,17 +495,99 @@ class BranchAndCutSolver:
             return SolveOutcome(st, self._relaxed_values, self._incumbent_values, self.stats)
         return SolveOutcome(SolutionType.VUOTUM, self._relaxed_values, None, self.stats)
 
+    def _push_root_decision_native(
+        self,
+        native_tree: NativeBCTree,
+        dec: BranchDecision,
+        lb: np.ndarray,
+        ub: np.ndarray,
+        snap: BasisSnapshot | None,
+        parent_obj: float,
+    ) -> None:
+        if dec.action == BranchAction.BRANCH_INTEGER:
+            j = dec.var_idx
+            v = dec.var_val
+            f_down = v - dec.down_bound
+            f_up = dec.up_bound - v
+            c1_args = (
+                ([(j, float(lb[j]), dec.down_bound)], snap, parent_obj, dec.down_estimate, 1, j, False, f_down)
+                if lb[j] <= dec.down_bound + self.config.primal_tol
+                else None
+            )
+            c2_args = (
+                ([(j, dec.up_bound, float(ub[j]))], snap, parent_obj, dec.up_estimate, 1, j, True, f_up)
+                if ub[j] >= dec.up_bound - self.config.primal_tol
+                else None
+            )
+            first, second = (c2_args, c1_args) if dec.prefer_up_first else (c1_args, c2_args)
+            if first is not None:
+                native_tree.push_initial_node(*first)
+            if second is not None:
+                native_tree.push_initial_node(*second)
+            return
+
+        if dec.action == BranchAction.BRANCH_SEMICONT:
+            j = dec.var_idx
+            if lb[j] <= self.config.primal_tol and ub[j] >= -self.config.primal_tol:
+                native_tree.push_initial_node([(j, 0.0, 0.0)], snap, parent_obj, parent_obj, 1, -1, False, 0.0)
+            if ub[j] >= dec.up_bound - self.config.primal_tol:
+                native_tree.push_initial_node(
+                    [(j, max(float(lb[j]), dec.up_bound), float(ub[j]))],
+                    snap,
+                    parent_obj,
+                    parent_obj,
+                    1,
+                    -1,
+                    False,
+                    0.0,
+                )
+            return
+
+        if dec.action == BranchAction.BRANCH_SOS:
+            if dec.sos_left_fix_zero is not None:
+                deltas: list[tuple[int, float, float]] = []
+                ok = True
+                for idx in dec.sos_left_fix_zero:
+                    if lb[idx] > self.config.primal_tol or ub[idx] < -self.config.primal_tol:
+                        ok = False
+                        break
+                    deltas.append((int(idx), 0.0, 0.0))
+                if ok:
+                    native_tree.push_initial_node(deltas, snap, parent_obj, parent_obj, 1, -1, False, 0.0)
+            if dec.sos_right_fix_zero is not None:
+                deltas = []
+                ok = True
+                for idx in dec.sos_right_fix_zero:
+                    if lb[idx] > self.config.primal_tol or ub[idx] < -self.config.primal_tol:
+                        ok = False
+                        break
+                    deltas.append((int(idx), 0.0, 0.0))
+                if ok:
+                    native_tree.push_initial_node(deltas, snap, parent_obj, parent_obj, 1, -1, False, 0.0)
+
+    def _run_native_worker(self) -> None:
+        assert self._tree_model is not None and self._native_tree is not None
+        solver = DualSimplexSolver(self._tree_model, self.config)
+        propagator = self._make_propagator()
+        cut_mgr = (
+            CutManager(self._tree_model, self.config, self._conflict_graph, self._vub_map, self.stats)
+            if (self.config.enable_cuts and self._tree_model.num_rows > 0 and self._tree_model.has_integer_or_binary_vars())
+            else None
+        )
+        cb_handler = _NativeWorkerCallbacks(self)
+        self._native_tree.run_worker(solver, propagator, cut_mgr, cb_handler)
+
     def _worker_entry(self) -> None:
-        assert self._queue is not None
+        assert self._native_tree is not None
         try:
-            self._run_worker_loop()
+            self._run_native_worker()
         except MemoryError:
             self._worker_error = True
-            self._queue.clear_on_abort()
+            self._native_tree.clear_on_abort()
             raise
         except Exception:
             self._worker_error = True
-            self._queue.request_stop()
+            self._native_tree.request_stop()
             raise
 
     def _make_propagator(self) -> NodePropagator | None:
@@ -1059,9 +1150,13 @@ class BranchAndCutSolver:
 
         t_lp = time.perf_counter_ns()
         out = LpSolver(local_cont_model, self.config).solve()
-        self.stats.lp_time_nanos += time.perf_counter_ns() - t_lp
-        self.stats.lp_solves += 1
-        self.stats.simplex_iterations += out.iterations
+        dt_lp = time.perf_counter_ns() - t_lp
+        if self._native_tree is not None:
+            self._native_tree.add_lp_stat(out.iterations, dt_lp)
+        else:
+            self.stats.lp_time_nanos += dt_lp
+            self.stats.lp_solves += 1
+            self.stats.simplex_iterations += out.iterations
 
         if out.status == SolutionType.VUOTUM and not math.isinf(out.max_error):
             return LpResult(LpStatus.INFEASIBLE, math.inf, None, None, out.iterations)
@@ -1083,9 +1178,13 @@ class BranchAndCutSolver:
         t_lp = time.perf_counter_ns()
         feas_cfg = replace(self.config, just_take_feasible=True)
         feas_out = LpSolver(local_cont_model, feas_cfg).solve()
-        self.stats.lp_time_nanos += time.perf_counter_ns() - t_lp
-        self.stats.lp_solves += 1
-        self.stats.simplex_iterations += feas_out.iterations
+        dt_lp2 = time.perf_counter_ns() - t_lp
+        if self._native_tree is not None:
+            self._native_tree.add_lp_stat(feas_out.iterations, dt_lp2)
+        else:
+            self.stats.lp_time_nanos += dt_lp2
+            self.stats.lp_solves += 1
+            self.stats.simplex_iterations += feas_out.iterations
 
         total_iters = out.iterations + feas_out.iterations
         if feas_out.status == SolutionType.VUOTUM and not math.isinf(feas_out.max_error):
@@ -1149,6 +1248,10 @@ class BranchAndCutSolver:
                     self._queue.update_cutoff(self._global_cutoff)
                     if self.config.just_take_feasible:
                         self._queue.request_stop()
+                if self._native_tree is not None:
+                    self._native_tree.update_cutoff(self._global_cutoff)
+                    if self.config.just_take_feasible:
+                        self._native_tree.request_stop()
             return True
 
     def _polish_fixed_integer_solution(self, orig_x: np.ndarray) -> np.ndarray | None:
@@ -1192,3 +1295,111 @@ class BranchAndCutSolver:
             if self.original_model.verify_feasibility(snapped, self.config):
                 return snapped
         return None
+
+
+_LP_STATUS_TO_CODE = {
+    LpStatus.OPTIMAL: 0,
+    LpStatus.INFEASIBLE: 1,
+    LpStatus.UNBOUNDED: 2,
+    LpStatus.ITERATION_LIMIT: 3,
+    LpStatus.NUMERICAL_ERROR: 4,
+}
+
+
+class _NativeWorkerCallbacks:
+    """Rare Python callbacks invoked under the GIL from NativeBCTree.run_worker()."""
+
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner: BranchAndCutSolver) -> None:
+        self._owner = owner
+
+    def recover_lp(
+        self,
+        work_lb_arr: np.ndarray,
+        work_ub_arr: np.ndarray,
+        parent_bound: float,
+        work_x_arr: np.ndarray,
+    ) -> tuple[int, float]:
+        res = self._owner._recover_with_feasibility_check(work_lb_arr, work_ub_arr, parent_bound)
+        if res.status == LpStatus.OPTIMAL and res.primal_values is not None:
+            np.copyto(work_x_arr, res.primal_values)
+            return 0, float(res.obj_val)
+        return _LP_STATUS_TO_CODE.get(res.status, 4), float(res.obj_val)
+
+    def try_tree_cuts(
+        self,
+        solver: DualSimplexSolver,
+        cut_mgr: CutManager,
+        work_x_arr: np.ndarray,
+        work_lb_arr: np.ndarray,
+        work_ub_arr: np.ndarray,
+        work_rc_arr: np.ndarray,
+    ) -> tuple[int, float, int, int]:
+        node_cuts = cut_mgr.separate(solver, work_x_arr, work_lb_arr, work_ub_arr, False)
+        if not node_cuts:
+            return 0, 0.0, 0, 0
+        t_lp = time.perf_counter_ns()
+        cut_res = solver.add_cuts_and_reoptimize(node_cuts, self._owner.config.max_lp_iterations)
+        dt_ns = time.perf_counter_ns() - t_lp
+        if cut_res.status == LpStatus.INFEASIBLE:
+            return 1, math.inf, int(cut_res.iterations), int(dt_ns)
+        if cut_res.status == LpStatus.OPTIMAL and cut_res.primal_values is not None:
+            np.copyto(work_x_arr, cut_res.primal_values)
+            if cut_res.reduced_costs is not None:
+                np.copyto(work_rc_arr, cut_res.reduced_costs)
+            return 2, float(cut_res.obj_val), int(cut_res.iterations), int(dt_ns)
+        return 3, 0.0, int(cut_res.iterations), int(dt_ns)
+
+    def try_integer_candidate(self, work_x_arr: np.ndarray) -> bool:
+        owner = self._owner
+        assert owner._post_map is not None
+        orig_cand = owner._post_map.unmap_solution(work_x_arr)
+        return bool(
+            owner.original_model.verify_feasibility(orig_cand, owner.config)
+            and owner._try_update_incumbent(orig_cand, from_heuristic=False)
+        )
+
+    def submit_heuristic_orig(self, orig_cand_arr: np.ndarray) -> None:
+        self._owner._try_update_incumbent(orig_cand_arr, from_heuristic=True)
+
+    def try_rins(self, work_x_arr: np.ndarray) -> None:
+        owner = self._owner
+        inc_snap = owner._incumbent_values
+        if inc_snap is None or owner._tree_model is None or owner._post_map is None:
+            return
+        rins_cand = try_rins(
+            owner._tree_model,
+            owner.original_model,
+            owner._post_map,
+            work_x_arr,
+            inc_snap,
+            owner.config,
+        )
+        if rins_cand is not None:
+            owner._try_update_incumbent(rins_cand, from_heuristic=True)
+
+    def check_sos_branch(
+        self,
+        work_x_arr: np.ndarray,
+        work_lb_arr: np.ndarray,
+        work_ub_arr: np.ndarray,
+    ) -> tuple[list[int] | None, list[int] | None] | None:
+        owner = self._owner
+        assert owner._tree_model is not None
+        for sos in owner._tree_model.sos_constraints:
+            dec = _check_sos_branch(sos, work_x_arr, work_lb_arr, work_ub_arr, owner.config)
+            if dec is not None:
+                return dec.sos_left_fix_zero, dec.sos_right_fix_zero
+        return None
+
+    def try_polish_leaf(self, work_x_arr: np.ndarray, already_checked: bool) -> None:
+        owner = self._owner
+        assert owner._post_map is not None
+        orig_cand = owner._post_map.unmap_solution(work_x_arr)
+        if not already_checked:
+            if owner.original_model.verify_feasibility(orig_cand, owner.config) and owner._try_update_incumbent(
+                orig_cand, from_heuristic=False
+            ):
+                return
+        owner._try_polish_and_update_incumbent(orig_cand)

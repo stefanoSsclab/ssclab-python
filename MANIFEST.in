@@ -1,3 +1,3 @@
 include LICENSE README.md pyproject.toml setup.py
-recursive-include src *.pyx *.pxd *.py py.typed
+recursive-include src *.pyx *.pxd *.hpp *.py py.typed
 recursive-include tests *.py

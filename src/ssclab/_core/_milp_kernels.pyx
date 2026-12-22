@@ -196,6 +196,33 @@ def verify_feasibility_fast(
     return ok
 
 
+cdef bint is_discrete_feasible_c(
+    const double* x,
+    const signed char* var_type,
+    const unsigned char* is_semicont,
+    const double* semi_lower,
+    int num_vars,
+    double p_tol,
+    double i_tol,
+) noexcept nogil:
+    cdef int j
+    cdef double v
+    cdef signed char vt
+    for j in range(num_vars):
+        v = x[j]
+        vt = var_type[j]
+        if vt == VAR_BINARY:
+            if fabs(v) > i_tol and fabs(v - 1.0) > i_tol:
+                return False
+        elif vt == VAR_INTEGER:
+            if fabs(v - rint(v)) > i_tol:
+                return False
+        if is_semicont[j] != 0:
+            if v > p_tol and v < semi_lower[j] - p_tol:
+                return False
+    return True
+
+
 def is_discrete_feasible_fast(
     double[::1] x,
     signed char[::1] var_type,
@@ -205,26 +232,11 @@ def is_discrete_feasible_fast(
     double p_tol,
     double i_tol,
 ) -> bool:
-    cdef int j
-    cdef double v
-    cdef signed char vt
-    cdef bint ok = True
+    cdef bint ok
+    if num_vars <= 0:
+        return True
     with nogil:
-        for j in range(num_vars):
-            v = x[j]
-            vt = var_type[j]
-            if vt == VAR_BINARY:
-                if fabs(v) > i_tol and fabs(v - 1.0) > i_tol:
-                    ok = False
-                    break
-            elif vt == VAR_INTEGER:
-                if fabs(v - rint(v)) > i_tol:
-                    ok = False
-                    break
-            if is_semicont[j] != 0:
-                if v > p_tol and v < semi_lower[j] - p_tol:
-                    ok = False
-                    break
+        ok = is_discrete_feasible_c(&x[0], &var_type[0], &is_semicont[0], &semi_lower[0], num_vars, p_tol, i_tol)
     return ok
 
 
@@ -269,6 +281,95 @@ def compute_locks_fast(
                         up_v[j] += 1
 
     return up_locks, down_locks
+
+
+cdef int try_rounding_c(
+    const double* x_lp,
+    int p_num_vars,
+    const signed char* p_var_type,
+    const unsigned char* p_is_semicont,
+    const double* p_semi_lower,
+    const double* node_lb,
+    const double* node_ub,
+    const int* up_locks,
+    const int* down_locks,
+    const int* orig_to_presolved,
+    const double* orig_fixed_values,
+    int o_num_vars,
+    int o_num_rows,
+    const double* o_lb,
+    const double* o_ub,
+    const signed char* o_var_type,
+    const unsigned char* o_is_semicont,
+    const double* o_semi_lower,
+    const double* o_semi_upper,
+    const int* o_csr_row_ptr,
+    const int* o_csr_col_idx,
+    const double* o_csr_val,
+    const double* o_row_lhs,
+    const double* o_row_rhs,
+    double primal_tol,
+    double feas_check_tol,
+    double int_tol,
+    double* cand_buf,
+    double* orig_out,
+) noexcept nogil:
+    cdef int j
+    cdef double val, rv, sl
+    cdef bint ok
+    if p_num_vars <= 0 or o_num_vars <= 0:
+        return 0
+
+    # Strategy 1: nearest integer rounding
+    for j in range(p_num_vars):
+        val = x_lp[j]
+        if p_var_type[j] != VAR_CONTINUOUS:
+            val = _clamp_c(rint(val), node_lb[j], node_ub[j])
+        if p_is_semicont[j] != 0:
+            sl = p_semi_lower[j]
+            if val < sl - primal_tol:
+                val = sl if val >= 0.5 * sl else 0.0
+        cand_buf[j] = val
+
+    _unmap_solution_c(cand_buf, orig_to_presolved, orig_fixed_values, orig_out, o_num_vars)
+    _snap_integers_c(orig_out, o_var_type, o_is_semicont, o_num_vars)
+    ok = _verify_feasibility_c(
+        orig_out, o_num_vars, o_num_rows,
+        o_lb, o_ub, o_var_type, o_is_semicont,
+        o_semi_lower, o_semi_upper,
+        o_csr_row_ptr, o_csr_col_idx, o_csr_val, o_row_lhs, o_row_rhs,
+        feas_check_tol, int_tol,
+    )
+    if ok:
+        return 1
+
+    # Strategy 2: lock-guided rounding
+    for j in range(p_num_vars):
+        val = x_lp[j]
+        if p_var_type[j] != VAR_CONTINUOUS:
+            rv = rint(val)
+            if fabs(val - rv) <= int_tol:
+                val = rv
+            elif up_locks[j] < down_locks[j]:
+                val = _clamp_c(ceil(val), node_lb[j], node_ub[j])
+            elif down_locks[j] < up_locks[j]:
+                val = _clamp_c(floor(val), node_lb[j], node_ub[j])
+            else:
+                val = _clamp_c(rv, node_lb[j], node_ub[j])
+        cand_buf[j] = val
+
+    _unmap_solution_c(cand_buf, orig_to_presolved, orig_fixed_values, orig_out, o_num_vars)
+    _snap_integers_c(orig_out, o_var_type, o_is_semicont, o_num_vars)
+    ok = _verify_feasibility_c(
+        orig_out, o_num_vars, o_num_rows,
+        o_lb, o_ub, o_var_type, o_is_semicont,
+        o_semi_lower, o_semi_upper,
+        o_csr_row_ptr, o_csr_col_idx, o_csr_val, o_row_lhs, o_row_rhs,
+        feas_check_tol, int_tol,
+    )
+    if ok:
+        return 2
+    return 0
 
 
 def try_rounding_fast(
@@ -505,11 +606,6 @@ def build_polish_bounds_fast(
 
 cdef class BoundDelta:
     """Compact persistent immutable single-variable monotonic bound tightening (~48 bytes)."""
-
-    cdef public BoundDelta parent
-    cdef public int var_idx
-    cdef public double lb
-    cdef public double ub
 
     def __cinit__(self, BoundDelta parent, int var_idx, double lb, double ub):
         self.parent = parent
@@ -788,37 +884,6 @@ cdef class NodePropagator:
     Runs incremental FBBT/VUB, flat CSR ConflictGraph propagation, and Reduced-Cost Fixing
     entirely inside C nogil so all worker threads scale linearly without GIL contention.
     """
-
-    cdef int num_vars
-    cdef int num_rows
-    cdef int prop_rows_limit
-    cdef int max_row_pops
-    cdef bint has_cg
-
-    # Keep Python references alive while holding raw C pointers
-    cdef object _keep_refs
-    cdef const signed char* var_type
-    cdef const unsigned char* is_semicont
-    cdef const int* csr_row_ptr
-    cdef const int* csr_col_idx
-    cdef const double* csr_val
-    cdef const double* row_lhs
-    cdef const double* row_rhs
-    cdef const int* csc_col_ptr
-    cdef const int* csc_col_rows
-    cdef const int* cg_ptr
-    cdef const int* cg_adj
-    cdef int cg_num_lits
-
-    # Reusable per-worker C work buffers
-    cdef int* row_queue
-    cdef int* row_stamp
-    cdef int stamp
-    cdef int* seed_buf
-    cdef int* chg_var
-    cdef double* chg_lb
-    cdef double* chg_ub
-    cdef int chg_cap
 
     def __cinit__(
         self,
@@ -1156,6 +1221,85 @@ cdef class NodePropagator:
         for k in range(chg_cnt):
             cur = BoundDelta(cur, self.chg_var[k], self.chg_lb[k], self.chg_ub[k])
         return cur
+
+    cdef bint propagate_single_c(self, int var_idx, double* lb, double* ub, int* chg_cnt_out) noexcept nogil:
+        chg_cnt_out[0] = 0
+        if var_idx < 0 or var_idx >= self.num_vars:
+            return True
+        self.seed_buf[0] = var_idx
+        return self._propagate_seeds_c(1, lb, ub, chg_cnt_out)
+
+    cdef int apply_rc_fixing_c(
+        self,
+        double obj_val,
+        double global_cutoff,
+        const double* reduced_costs,
+        const signed char* var_status,
+        const double* x_lp,
+        double* lb,
+        double* ub,
+        int* prop_chg_out,
+        bint* lp_violated_out,
+    ) noexcept nogil:
+        cdef int n = self.num_vars
+        cdef int j, fixed_cnt = 0
+        cdef double gap, safe_gap, lj, uj, dj, max_delta, new_ub, new_lb, xv
+        cdef signed char st
+        cdef bint ok
+
+        prop_chg_out[0] = 0
+        lp_violated_out[0] = False
+        if n <= 0 or (not isfinite(global_cutoff)) or (not isfinite(obj_val)):
+            return 0
+        gap = global_cutoff - obj_val
+        if gap <= 0.0 or gap > 1e12:
+            return 0
+
+        for j in range(n):
+            st = var_status[j]
+            if st == 1 and reduced_costs[j] < -1e-5:
+                return 0
+            if st == 2 and reduced_costs[j] > 1e-5:
+                return 0
+
+        safe_gap = gap + 1e-6 * (1.0 + fabs(global_cutoff))
+        for j in range(n):
+            if self.var_type[j] == VAR_CONTINUOUS or self.is_semicont[j] != 0:
+                continue
+            lj = lb[j]
+            uj = ub[j]
+            if uj - lj <= 1e-6:
+                continue
+            st = var_status[j]
+            dj = reduced_costs[j]
+            if st == 1 and dj > 1e-6 and (not isinf(lj)):
+                max_delta = safe_gap / dj
+                if isinf(uj) or lj + max_delta < uj - 0.5:
+                    new_ub = floor(lj + max_delta)
+                    if new_ub < uj - 1e-9 and new_ub >= lj - 1e-9:
+                        ub[j] = lj if lj > new_ub else new_ub
+                        self.seed_buf[fixed_cnt] = j
+                        fixed_cnt += 1
+            elif st == 2 and dj < -1e-6 and (not isinf(uj)):
+                max_delta = safe_gap / (-dj)
+                if isinf(lj) or uj - max_delta > lj + 0.5:
+                    new_lb = ceil(uj - max_delta)
+                    if new_lb > lj + 1e-9 and new_lb <= uj + 1e-9:
+                        lb[j] = uj if uj < new_lb else new_lb
+                        self.seed_buf[fixed_cnt] = j
+                        fixed_cnt += 1
+
+        if fixed_cnt <= 0:
+            return 0
+        ok = self._propagate_seeds_c(fixed_cnt, lb, ub, prop_chg_out)
+        if not ok:
+            return -1
+        for j in range(n):
+            xv = x_lp[j]
+            if xv < lb[j] - 1e-6 or xv > ub[j] + 1e-6:
+                lp_violated_out[0] = True
+                break
+        return fixed_cnt
 
     def propagate_single(self, int var_idx, double[::1] lb, double[::1] ub, BoundDelta base_bounds=None):
         cdef int chg_cnt = 0

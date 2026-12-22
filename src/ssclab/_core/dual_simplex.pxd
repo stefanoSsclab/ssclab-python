@@ -106,3 +106,27 @@ cdef class DualSimplexSolver:
     cdef void _compute_basic_values(self) noexcept nogil
     cdef int _solve_internal_c(self, int max_iter, bint need_refactor, int* total_iter_out) noexcept nogil
     cdef void extract_tableau_row_c(self, int basic_row_pos, double* alpha_out) noexcept nogil
+    cdef void truncate_cuts_c(self, int target_m) noexcept nogil
+    cdef int warm_start_solve_c(
+        self,
+        const int* snap_basis,
+        const signed char* snap_status,
+        int snap_m,
+        const double* node_lb,
+        const double* node_ub,
+        int max_iter,
+        bint reuse_hot_lu,
+        double* out_obj,
+        double* out_x,
+        double* out_rc,
+        int* out_iters,
+    ) noexcept nogil
+    cdef int strong_branch_probe_c(
+        self,
+        int var_idx,
+        double new_lb,
+        double new_ub,
+        int iter_limit,
+        double* out_obj,
+        int* out_iters,
+    ) noexcept nogil
