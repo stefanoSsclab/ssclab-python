@@ -714,14 +714,15 @@ cdef class DualSimplexSolver:
 
         if snap_basis != NULL and snap_status != NULL:
             same_basis = self.has_hot_lu and (not self.lu.needs_refactor_c())
-            if same_basis:
-                for i in range(self.m):
-                    if self.basis[i] != snap_basis[i]:
-                        same_basis = False
-                        break
-            if self.m > 0:
-                memcpy(self.basis, snap_basis, self.m * sizeof(int))
-            if self.total_cols > 0:
+            if snap_basis != self.basis:
+                if same_basis:
+                    for i in range(self.m):
+                        if self.basis[i] != snap_basis[i]:
+                            same_basis = False
+                            break
+                if self.m > 0:
+                    memcpy(self.basis, snap_basis, self.m * sizeof(int))
+            if snap_status != self.var_status and self.total_cols > 0:
                 memcpy(self.var_status, snap_status, self.total_cols * sizeof(signed char))
             for j in range(self.total_cols):
                 if self.var_status[j] != ST_BASIC:

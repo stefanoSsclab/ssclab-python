@@ -6,10 +6,12 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <vector>
 
 namespace ssclab_native {
@@ -74,7 +76,7 @@ inline void materialize_delta_bounds(
 }
 
 // ---------------------------------------------------------------------------
-// Ref-counted BasisSnapshot (flat C buffers, zero Python/NumPy overhead)
+// Ref-counted BasisSnapshot (single contiguous malloc block for cache locality & 3x fewer heap ops)
 // ---------------------------------------------------------------------------
 struct BasisSnap {
     std::atomic<int> refcount;
@@ -85,30 +87,46 @@ struct BasisSnap {
     int8_t* var_status;
     std::atomic<int64_t>* mem_counter;
 
-    BasisSnap(const int* b, const signed char* st, int m, int tc, std::atomic<int64_t>* mc)
-        : refcount(1), num_rows(m), total_cols(tc), mem_counter(mc) {
-        basis = (m > 0) ? new int[static_cast<size_t>(m)] : nullptr;
-        var_status = (tc > 0) ? new int8_t[static_cast<size_t>(tc)] : nullptr;
-        if (m > 0 && b != nullptr) {
-            std::memcpy(basis, b, static_cast<size_t>(m) * sizeof(int));
-        }
-        if (tc > 0 && st != nullptr) {
-            std::memcpy(var_status, st, static_cast<size_t>(tc) * sizeof(int8_t));
-        }
-        approx_bytes = static_cast<int64_t>(sizeof(BasisSnap))
-                     + static_cast<int64_t>(m) * static_cast<int64_t>(sizeof(int))
-                     + static_cast<int64_t>(tc);
+    BasisSnap(int m, int tc, int64_t bytes, int* b_ptr, int8_t* st_ptr, std::atomic<int64_t>* mc) noexcept
+        : refcount(1),
+          num_rows(m),
+          total_cols(tc),
+          approx_bytes(bytes),
+          basis(b_ptr),
+          var_status(st_ptr),
+          mem_counter(mc) {
         if (mem_counter != nullptr) {
             mem_counter->fetch_add(approx_bytes, std::memory_order_relaxed);
         }
     }
 
     ~BasisSnap() {
-        delete[] basis;
-        delete[] var_status;
         if (mem_counter != nullptr) {
             mem_counter->fetch_sub(approx_bytes, std::memory_order_relaxed);
         }
+    }
+
+    static BasisSnap* create(
+        const int* b, const signed char* st, int m, int tc, std::atomic<int64_t>* mc
+    ) {
+        size_t header_sz = (sizeof(BasisSnap) + 7u) & ~size_t(7u);
+        size_t basis_sz = (m > 0) ? (static_cast<size_t>(m) * sizeof(int)) : 0u;
+        size_t status_sz = (tc > 0) ? static_cast<size_t>(tc) : 0u;
+        size_t total_sz = header_sz + basis_sz + status_sz;
+        void* raw = std::malloc(total_sz);
+        if (raw == nullptr) {
+            throw std::bad_alloc();
+        }
+        uint8_t* bytes = static_cast<uint8_t*>(raw);
+        int* b_ptr = (m > 0) ? reinterpret_cast<int*>(bytes + header_sz) : nullptr;
+        int8_t* st_ptr = (tc > 0) ? reinterpret_cast<int8_t*>(bytes + header_sz + basis_sz) : nullptr;
+        if (m > 0 && b != nullptr) {
+            std::memcpy(b_ptr, b, basis_sz);
+        }
+        if (tc > 0 && st != nullptr) {
+            std::memcpy(st_ptr, st, status_sz);
+        }
+        return new (raw) BasisSnap(m, tc, static_cast<int64_t>(total_sz), b_ptr, st_ptr, mc);
     }
 };
 
@@ -120,8 +138,15 @@ inline void retain_basis(BasisSnap* s) noexcept {
 
 inline void release_basis(BasisSnap* s) noexcept {
     if (s != nullptr && s->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        delete s;
+        s->~BasisSnap();
+        std::free(s);
     }
+}
+
+inline BasisSnap* create_basis_snap(
+    const int* b, const signed char* st, int m, int tc, std::atomic<int64_t>* mc
+) {
+    return BasisSnap::create(b, st, m, tc, mc);
 }
 
 // ---------------------------------------------------------------------------
@@ -217,11 +242,14 @@ struct BestEstimateGreater {
 // ---------------------------------------------------------------------------
 class NativeNodeQueue {
 public:
-    std::atomic<int64_t> approx_bytes{0};
-    std::atomic<int> approx_live_nodes{0};
-    std::atomic<bool> stop_requested{false};
+    // Read-mostly atomics isolated on their own cache line to prevent false sharing across workers
+    alignas(64) std::atomic<bool> stop_requested{false};
     std::atomic<bool> has_incumbent{false};
     std::atomic<double> global_cutoff{std::numeric_limits<double>::infinity()};
+
+    // Write-heavy counters on a separate cache line
+    alignas(64) std::atomic<int64_t> approx_bytes{0};
+    std::atomic<int> approx_live_nodes{0};
 
     explicit NativeNodeQueue(bool just_take_feasible)
         : just_take_feasible_(just_take_feasible) {}
@@ -452,8 +480,14 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Thread-safe NativePseudoCostTable (100% C++17 nogil)
+// Thread-safe NativePseudoCostTable (100% C++17 nogil, batched updates + SB attempt cap)
 // ---------------------------------------------------------------------------
+struct PcUpdate {
+    int var_idx;
+    bool is_up;
+    double unit;
+};
+
 class NativePseudoCostTable {
 public:
     int num_vars;
@@ -461,6 +495,7 @@ public:
     std::vector<double> up_sum;
     std::vector<int> down_count;
     std::vector<int> up_count;
+    std::vector<int> sb_probes;
     double global_down_sum{0.0};
     double global_up_sum{0.0};
     int global_down_count{0};
@@ -472,7 +507,8 @@ public:
           down_sum(static_cast<size_t>(std::max(0, n)), 0.0),
           up_sum(static_cast<size_t>(std::max(0, n)), 0.0),
           down_count(static_cast<size_t>(std::max(0, n)), 0),
-          up_count(static_cast<size_t>(std::max(0, n)), 0) {}
+          up_count(static_cast<size_t>(std::max(0, n)), 0),
+          sb_probes(static_cast<size_t>(std::max(0, n)), 0) {}
 
     void init_from(
         const double* ds, const double* us,
@@ -485,11 +521,24 @@ public:
             std::memcpy(up_sum.data(), us, static_cast<size_t>(num_vars) * sizeof(double));
             std::memcpy(down_count.data(), dc, static_cast<size_t>(num_vars) * sizeof(int));
             std::memcpy(up_count.data(), uc, static_cast<size_t>(num_vars) * sizeof(int));
+            std::fill(sb_probes.begin(), sb_probes.end(), 0);
         }
         global_down_sum = gds;
         global_up_sum = gus;
         global_down_count = gdc;
         global_up_count = guc;
+    }
+
+    inline bool is_var_reliable_fast(int var_idx, int rel_thresh) const noexcept {
+        if (var_idx < 0 || var_idx >= num_vars) return true;
+        return (down_count[var_idx] >= rel_thresh && up_count[var_idx] >= rel_thresh)
+            || (sb_probes[var_idx] >= 2 * rel_thresh);
+    }
+
+    void record_sb_attempt(int var_idx) noexcept {
+        if (var_idx < 0 || var_idx >= num_vars) return;
+        std::lock_guard<std::mutex> lk(mtx);
+        sb_probes[var_idx] += 1;
     }
 
     void record(int var_idx, bool is_up, double frac, double degradation) noexcept {
@@ -507,6 +556,27 @@ public:
             down_count[var_idx] += 1;
             global_down_sum += unit;
             global_down_count += 1;
+        }
+    }
+
+    void record_batch(const PcUpdate* items, int count) noexcept {
+        if (count <= 0) return;
+        std::lock_guard<std::mutex> lk(mtx);
+        for (int i = 0; i < count; ++i) {
+            int j = items[i].var_idx;
+            if (j < 0 || j >= num_vars) continue;
+            double unit = items[i].unit;
+            if (items[i].is_up) {
+                up_sum[j] += unit;
+                up_count[j] += 1;
+                global_up_sum += unit;
+                global_up_count += 1;
+            } else {
+                down_sum[j] += unit;
+                down_count[j] += 1;
+                global_down_sum += unit;
+                global_down_count += 1;
+            }
         }
     }
 
@@ -539,6 +609,8 @@ public:
         const double* us_ptr = up_sum.data();
         const int* dc_ptr = down_count.data();
         const int* uc_ptr = up_count.data();
+        const int* sbp_ptr = sb_probes.data();
+        const int sb_cap = 2 * rel_thresh;
 
         int count = 0;
         int best_var = -1;
@@ -586,7 +658,7 @@ public:
                 double est_u = avg_u * frac_up;
                 double s = std::max(est_d, 1e-6) * std::max(est_u, 1e-6);
                 if (std::isnan(s)) s = 0.0;
-                bool rel = (dc >= rel_thresh && uc >= rel_thresh);
+                bool rel = (dc >= rel_thresh && uc >= rel_thresh) || (sbp_ptr[j] >= sb_cap);
                 if (!rel) any_unrel = true;
 
                 double ddeg = avg_d_est * frac;
@@ -693,6 +765,25 @@ struct NativeSharedStats {
         lp_solves.fetch_add(1, std::memory_order_relaxed);
         simplex_iterations.fetch_add(iters, std::memory_order_relaxed);
         lp_time_nanos.fetch_add(dt_ns, std::memory_order_relaxed);
+    }
+
+    inline int64_t flush_worker_batch(
+        int64_t d_nodes,
+        int64_t d_lp_solves,
+        int64_t d_iters,
+        int64_t d_lp_ns,
+        int64_t d_pruned_bnd,
+        int64_t d_pruned_inf
+    ) noexcept {
+        if (d_lp_solves > 0) lp_solves.fetch_add(d_lp_solves, std::memory_order_relaxed);
+        if (d_iters > 0) simplex_iterations.fetch_add(d_iters, std::memory_order_relaxed);
+        if (d_lp_ns > 0) lp_time_nanos.fetch_add(d_lp_ns, std::memory_order_relaxed);
+        if (d_pruned_bnd > 0) nodes_pruned_by_bound.fetch_add(d_pruned_bnd, std::memory_order_relaxed);
+        if (d_pruned_inf > 0) nodes_pruned_by_infeasibility.fetch_add(d_pruned_inf, std::memory_order_relaxed);
+        if (d_nodes > 0) {
+            return nodes_explored.fetch_add(d_nodes, std::memory_order_relaxed) + d_nodes;
+        }
+        return nodes_explored.load(std::memory_order_relaxed);
     }
 
     inline void add_pruned_bound() noexcept {

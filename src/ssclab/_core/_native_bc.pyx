@@ -55,8 +55,8 @@ cdef extern from "_native_tree.hpp" namespace "ssclab_native" nogil:
         int total_cols
         int* basis
         signed char* var_status
-        BasisSnap(const int* b, const signed char* st, int m, int tc, atomic_int64* mc) except +
 
+    BasisSnap* create_basis_snap(const int* b, const signed char* st, int m, int tc, atomic_int64* mc) except +
     void retain_basis(BasisSnap* s) noexcept
     void release_basis(BasisSnap* s) noexcept
 
@@ -104,6 +104,11 @@ cdef extern from "_native_tree.hpp" namespace "ssclab_native" nogil:
         void mark_worker_finished() except +
         NativeSearchNode* pop_or_wait() except +
 
+    cdef struct PcUpdate:
+        int var_idx
+        cpp_bool is_up
+        double unit
+
     cdef cppclass NativePseudoCostTable:
         NativePseudoCostTable(int n) except +
         void init_from(
@@ -111,7 +116,10 @@ cdef extern from "_native_tree.hpp" namespace "ssclab_native" nogil:
             const int* dc, const int* uc,
             double gds, double gus, int gdc, int guc,
         ) except +
+        cpp_bool is_var_reliable_fast(int var_idx, int rel_thresh) noexcept
+        void record_sb_attempt(int var_idx) noexcept
         void record(int var_idx, cpp_bool is_up, double frac, double degradation) noexcept
+        void record_batch(const PcUpdate* items, int count) noexcept
         int select_candidates(
             const double* x_lp,
             const double* node_lb,
@@ -140,6 +148,14 @@ cdef extern from "_native_tree.hpp" namespace "ssclab_native" nogil:
         ) noexcept
         int64_t add_nodes_explored(int64_t d) noexcept
         void add_lp_solve(int64_t iters, int64_t dt_ns) noexcept
+        int64_t flush_worker_batch(
+            int64_t d_nodes,
+            int64_t d_lp_solves,
+            int64_t d_iters,
+            int64_t d_lp_ns,
+            int64_t d_pruned_bnd,
+            int64_t d_pruned_inf,
+        ) noexcept
         void add_pruned_bound() noexcept
         void add_pruned_infeas() noexcept
         void add_strong_branch(int64_t calls, int64_t iters) noexcept
@@ -450,7 +466,7 @@ cdef class NativeBCTree:
                 tc = <int>st_arr.shape[0]
                 b_v = b_arr
                 st_v = st_arr
-                bas = new BasisSnap(
+                bas = create_basis_snap(
                     &b_v[0] if m_rows > 0 else NULL,
                     &st_v[0] if tc > 0 else NULL,
                     m_rows,
@@ -545,6 +561,7 @@ cdef class NativeBCTree:
         cdef BoundDeltaNode* cur_bounds = NULL
         cdef BoundDeltaNode* ch_bnd = NULL
         cdef BasisSnap* bas = NULL
+        cdef BasisSnap* prim_bas = NULL
         cdef BasisSnap* sec_bas = NULL
         cdef BasisSnap* down_bas = NULL
         cdef BasisSnap* up_bas = NULL
@@ -553,6 +570,15 @@ cdef class NativeBCTree:
         cdef bint hot_lu_available = False
         cdef bint has_basis = False
         cdef bint can_hot_lu = False
+        cdef bint mem_save = False
+        cdef bint will_plunge = False
+        cdef bint drop_sec_bas = False
+        cdef bint has_down = False
+        cdef bint has_up = False
+        cdef bint has_prim = False
+        cdef bint has_sec = False
+        cdef bint need_prim_bas = False
+        cdef bint need_sec_bas = False
         cdef bint prop_ok = True
         cdef bint lp_violated = False
         cdef bint checked_orig_cand = False
@@ -570,7 +596,18 @@ cdef class NativeBCTree:
 
         cdef int plunge_depth = 0
         cdef int64_t local_nodes = 0
-        cdef int64_t explored = 0
+        cdef int64_t loc_nodes = 0
+        cdef int64_t loc_lp_solves = 0
+        cdef int64_t loc_iters = 0
+        cdef int64_t loc_lp_ns = 0
+        cdef int64_t loc_pruned_bnd = 0
+        cdef int64_t loc_pruned_inf = 0
+        cdef int64_t cached_global_lp = self.stats.get_lp_solves()
+        cdef int64_t flush_mask = 63 if self.max_simplexes >= 5000 else 0
+        cdef int64_t explored = self.stats.get_nodes_explored()
+        cdef PcUpdate pc_buf[32]
+        cdef int pc_buf_len = 0
+        cdef double pc_deg = 0.0
         cdef int64_t t0_ns = 0
         cdef int64_t dt_ns = 0
         cdef int warm_iter_cap = 0
@@ -643,16 +680,27 @@ cdef class NativeBCTree:
                             local_dfs_stack.pop_back()
                             hot_lu_available = False
 
-                        if self.stats.get_lp_solves() >= self.max_simplexes:
-                            self.stats.set_hit_max_simplex()
-                            self.queue.request_stop()
-                            release_node(current)
-                            current = NULL
-                            break
+                        if cached_global_lp + loc_lp_solves >= self.max_simplexes:
+                            explored = self.stats.flush_worker_batch(
+                                loc_nodes, loc_lp_solves, loc_iters, loc_lp_ns, loc_pruned_bnd, loc_pruned_inf
+                            )
+                            loc_nodes = 0
+                            loc_lp_solves = 0
+                            loc_iters = 0
+                            loc_lp_ns = 0
+                            loc_pruned_bnd = 0
+                            loc_pruned_inf = 0
+                            cached_global_lp = self.stats.get_lp_solves()
+                            if cached_global_lp >= self.max_simplexes:
+                                self.stats.set_hit_max_simplex()
+                                self.queue.request_stop()
+                                release_node(current)
+                                current = NULL
+                                break
 
                         cutoff = self.queue.get_global_cutoff()
                         if current.parent_bound >= cutoff - 1e-9:
-                            self.stats.add_pruned_bound()
+                            loc_pruned_bnd += 1
                             release_node(current)
                             current = NULL
                             continue
@@ -667,7 +715,7 @@ cdef class NativeBCTree:
                             prop_chg = 0
                             prop_ok = prop.propagate_single_c(cur_bounds.var_idx, work_lb, work_ub, &prop_chg)
                             if not prop_ok:
-                                self.stats.add_pruned_infeas()
+                                loc_pruned_inf += 1
                                 release_delta(cur_bounds)
                                 cur_bounds = NULL
                                 release_node(current)
@@ -693,6 +741,10 @@ cdef class NativeBCTree:
                             snap_b = current.basis.basis
                             snap_st = current.basis.var_status
                             snap_m = current.basis.num_rows
+                        elif hot_lu_available:
+                            snap_b = solver.basis
+                            snap_st = solver.var_status
+                            snap_m = solver.m
                         else:
                             snap_b = NULL
                             snap_st = NULL
@@ -706,9 +758,24 @@ cdef class NativeBCTree:
                             &obj_val, work_x, work_rc, &lp_iters,
                         )
                         dt_ns = steady_now_ns() - t0_ns
-                        self.stats.add_lp_solve(lp_iters, dt_ns)
-                        explored = self.stats.add_nodes_explored(1)
+                        loc_lp_solves += 1
+                        loc_iters += lp_iters
+                        loc_lp_ns += dt_ns
+                        loc_nodes += 1
                         local_nodes += 1
+                        if (local_nodes & flush_mask) == 0:
+                            explored = self.stats.flush_worker_batch(
+                                loc_nodes, loc_lp_solves, loc_iters, loc_lp_ns, loc_pruned_bnd, loc_pruned_inf
+                            )
+                            loc_nodes = 0
+                            loc_lp_solves = 0
+                            loc_iters = 0
+                            loc_lp_ns = 0
+                            loc_pruned_bnd = 0
+                            loc_pruned_inf = 0
+                            cached_global_lp = self.stats.get_lp_solves()
+                        else:
+                            explored += 1
                         has_basis = (lp_status == LP_OPTIMAL)
 
                         # Retry once from clean all-logical basis if warm-start hit numerical trouble or stall
@@ -725,7 +792,9 @@ cdef class NativeBCTree:
                                 &obj_val, work_x, work_rc, &lp_iters,
                             )
                             dt_ns = steady_now_ns() - t0_ns
-                            self.stats.add_lp_solve(lp_iters, dt_ns)
+                            loc_lp_solves += 1
+                            loc_iters += lp_iters
+                            loc_lp_ns += dt_ns
                             hot_lu_available = False
                             has_basis = (lp_status == LP_OPTIMAL)
 
@@ -741,7 +810,7 @@ cdef class NativeBCTree:
                                 obj_val = <double>rec_obj
 
                         if lp_status == LP_INFEASIBLE:
-                            self.stats.add_pruned_infeas()
+                            loc_pruned_inf += 1
                             release_delta(cur_bounds)
                             cur_bounds = NULL
                             release_node(current)
@@ -755,17 +824,29 @@ cdef class NativeBCTree:
                             current = NULL
                             continue
 
-                        if current.branch_var >= 0:
-                            self.pc.record(
-                                current.branch_var,
-                                current.branch_up,
-                                current.branch_frac,
-                                obj_val - current.parent_bound,
-                            )
+                        if current.branch_var >= 0 and current.branch_frac > 1e-6:
+                            if self.pc.is_var_reliable_fast(current.branch_var, self.reliability_threshold):
+                                pc_deg = obj_val - current.parent_bound
+                                if pc_deg < 0.0:
+                                    pc_deg = 0.0
+                                pc_buf[pc_buf_len].var_idx = current.branch_var
+                                pc_buf[pc_buf_len].is_up = current.branch_up
+                                pc_buf[pc_buf_len].unit = pc_deg / current.branch_frac
+                                pc_buf_len += 1
+                                if pc_buf_len >= 32:
+                                    self.pc.record_batch(pc_buf, pc_buf_len)
+                                    pc_buf_len = 0
+                            else:
+                                self.pc.record(
+                                    current.branch_var,
+                                    current.branch_up,
+                                    current.branch_frac,
+                                    obj_val - current.parent_bound,
+                                )
 
                         cutoff = self.queue.get_global_cutoff()
                         if obj_val >= cutoff - 1e-9:
-                            self.stats.add_pruned_bound()
+                            loc_pruned_bnd += 1
                             release_delta(cur_bounds)
                             cur_bounds = NULL
                             release_node(current)
@@ -783,9 +864,11 @@ cdef class NativeBCTree:
                                 c_cut_iters = <int64_t>cut_iters
                                 c_cut_dt = <int64_t>cut_dt
                             if c_cut_code > 0:
-                                self.stats.add_lp_solve(c_cut_iters, c_cut_dt)
+                                loc_lp_solves += 1
+                                loc_iters += c_cut_iters
+                                loc_lp_ns += c_cut_dt
                                 if c_cut_code == 1:
-                                    self.stats.add_pruned_infeas()
+                                    loc_pruned_inf += 1
                                     release_delta(cur_bounds)
                                     cur_bounds = NULL
                                     release_node(current)
@@ -795,7 +878,7 @@ cdef class NativeBCTree:
                                     obj_val = c_cut_obj
                                     cutoff = self.queue.get_global_cutoff()
                                     if obj_val >= cutoff - 1e-9:
-                                        self.stats.add_pruned_bound()
+                                        loc_pruned_bnd += 1
                                         release_delta(cur_bounds)
                                         cur_bounds = NULL
                                         release_node(current)
@@ -877,7 +960,7 @@ cdef class NativeBCTree:
                                 work_lb, work_ub, &prop_chg, &lp_violated,
                             )
                             if rc_fixed < 0:
-                                self.stats.add_pruned_infeas()
+                                loc_pruned_inf += 1
                                 release_delta(cur_bounds)
                                 cur_bounds = NULL
                                 release_node(current)
@@ -892,19 +975,11 @@ cdef class NativeBCTree:
                                         cur_bounds, prop.chg_var[k], prop.chg_lb[k], prop.chg_ub[k]
                                     )
                                 if lp_violated:
-                                    bas = NULL
-                                    if solver.m == base_tree_rows:
-                                        bas = new BasisSnap(
-                                            solver.basis, solver.var_status, solver.m, solver.total_cols,
-                                            self.queue.mem_counter_ptr(),
-                                        )
                                     next_node = new NativeSearchNode(
-                                        self.queue.next_id(), cur_bounds, bas,
+                                        self.queue.next_id(), cur_bounds, <BasisSnap*>NULL,
                                         obj_val, obj_val, current.depth, -1, False, 0.0,
                                         self.queue.mem_counter_ptr(),
                                     )
-                                    release_basis(bas)
-                                    bas = NULL
                                     release_delta(cur_bounds)
                                     cur_bounds = NULL
                                     release_node(current)
@@ -917,6 +992,9 @@ cdef class NativeBCTree:
                         secondary_child = NULL
                         branched_special = False
                         can_hot_lu = has_basis and (solver.m == base_tree_rows)
+                        mem_save = self.queue.is_memory_saving_mode()
+                        will_plunge = mem_save or (plunge_depth < self.max_plunge_depth)
+                        drop_sec_bas = self.queue.should_drop_basis()
 
                         # 1) SOS1/SOS2 dichotomy (only if model has SOS constraints)
                         if self.has_sos:
@@ -925,13 +1003,16 @@ cdef class NativeBCTree:
                                 if sos_res is not None:
                                     branched_special = True
                                     sos_left, sos_right = sos_res
+                                    need_prim_bas = can_hot_lu and (not will_plunge)
+                                    need_sec_bas = can_hot_lu and (not drop_sec_bas)
                                     bas = NULL
-                                    if can_hot_lu:
-                                        bas = new BasisSnap(
+                                    if need_prim_bas or need_sec_bas:
+                                        bas = create_basis_snap(
                                             solver.basis, solver.var_status, solver.m, solver.total_cols,
                                             self.queue.mem_counter_ptr(),
                                         )
-                                    sec_bas = <BasisSnap*>NULL if self.queue.should_drop_basis() else bas
+                                    prim_bas = bas if need_prim_bas else <BasisSnap*>NULL
+                                    sec_bas = bas if need_sec_bas else <BasisSnap*>NULL
                                     if sos_left is not None:
                                         ch_bnd = cur_bounds
                                         retain_delta(ch_bnd)
@@ -944,7 +1025,7 @@ cdef class NativeBCTree:
                                             ch_bnd = _chain_delta_owned(ch_bnd, j, 0.0, 0.0)
                                         if ok_sos:
                                             primary_child = new NativeSearchNode(
-                                                self.queue.next_id(), ch_bnd, bas,
+                                                self.queue.next_id(), ch_bnd, prim_bas,
                                                 obj_val, obj_val, current.depth + 1, -1, False, 0.0,
                                                 self.queue.mem_counter_ptr(),
                                             )
@@ -985,25 +1066,30 @@ cdef class NativeBCTree:
                                 up_lb = self.p_semi_lower[sc_j]
                                 if self.p_var_type[sc_j] != 0:
                                     up_lb = ceil(up_lb - 1e-9)
+                                lo_j = work_lb[sc_j]
+                                hi_j = work_ub[sc_j]
+                                has_prim = (lo_j <= self.primal_tol and hi_j >= -self.primal_tol)
+                                has_sec = (hi_j >= up_lb - self.primal_tol)
+                                need_prim_bas = can_hot_lu and has_prim and (not will_plunge)
+                                need_sec_bas = can_hot_lu and has_sec and (not drop_sec_bas)
                                 bas = NULL
-                                if can_hot_lu:
-                                    bas = new BasisSnap(
+                                if need_prim_bas or need_sec_bas:
+                                    bas = create_basis_snap(
                                         solver.basis, solver.var_status, solver.m, solver.total_cols,
                                         self.queue.mem_counter_ptr(),
                                     )
-                                sec_bas = <BasisSnap*>NULL if self.queue.should_drop_basis() else bas
-                                lo_j = work_lb[sc_j]
-                                hi_j = work_ub[sc_j]
-                                if lo_j <= self.primal_tol and hi_j >= -self.primal_tol:
+                                prim_bas = bas if need_prim_bas else <BasisSnap*>NULL
+                                sec_bas = bas if need_sec_bas else <BasisSnap*>NULL
+                                if has_prim:
                                     ch_bnd = new BoundDeltaNode(cur_bounds, sc_j, 0.0, 0.0)
                                     primary_child = new NativeSearchNode(
-                                        self.queue.next_id(), ch_bnd, bas,
+                                        self.queue.next_id(), ch_bnd, prim_bas,
                                         obj_val, obj_val, current.depth + 1, -1, False, 0.0,
                                         self.queue.mem_counter_ptr(),
                                     )
                                     release_delta(ch_bnd)
                                     ch_bnd = NULL
-                                if hi_j >= up_lb - self.primal_tol:
+                                if has_sec:
                                     ch_bnd = new BoundDeltaNode(
                                         cur_bounds, sc_j, lo_j if lo_j > up_lb else up_lb, hi_j
                                     )
@@ -1023,7 +1109,7 @@ cdef class NativeBCTree:
                                 has_basis
                                 and self.enable_strong_branching
                                 and n >= 4
-                                and self.stats.get_lp_solves() < (self.max_simplexes // 2)
+                                and (cached_global_lp + loc_lp_solves) < (self.max_simplexes // 2)
                             )
                             best_var = -1
                             best_ddeg = 0.0
@@ -1134,6 +1220,9 @@ cdef class NativeBCTree:
                                         else:
                                             deg_up = udeg_by_var[j]
 
+                                        if down_st != LP_OPTIMAL or f_down <= 1e-6 or up_st != LP_OPTIMAL or f_up <= 1e-6:
+                                            self.pc.record_sb_attempt(j)
+
                                         score = (deg_down if deg_down > 1e-6 else 1e-6) * (
                                             deg_up if deg_up > 1e-6 else 1e-6
                                         )
@@ -1161,7 +1250,7 @@ cdef class NativeBCTree:
                                     self.stats.add_strong_branch(sb_calls_acc, sb_iters_acc)
 
                                 if sb_pruned:
-                                    self.stats.add_pruned_bound()
+                                    loc_pruned_bnd += 1
                                     release_delta(cur_bounds)
                                     cur_bounds = NULL
                                     release_node(current)
@@ -1171,19 +1260,11 @@ cdef class NativeBCTree:
                                 if sb_tightened:
                                     if tight_var >= 0:
                                         cur_bounds = _chain_delta_owned(cur_bounds, tight_var, tight_lb, tight_ub)
-                                    bas = NULL
-                                    if can_hot_lu:
-                                        bas = new BasisSnap(
-                                            solver.basis, solver.var_status, solver.m, solver.total_cols,
-                                            self.queue.mem_counter_ptr(),
-                                        )
                                     next_node = new NativeSearchNode(
-                                        self.queue.next_id(), cur_bounds, bas,
+                                        self.queue.next_id(), cur_bounds, <BasisSnap*>NULL,
                                         obj_val, obj_val, current.depth, -1, False, 0.0,
                                         self.queue.mem_counter_ptr(),
                                     )
-                                    release_basis(bas)
-                                    bas = NULL
                                     release_delta(cur_bounds)
                                     cur_bounds = NULL
                                     release_node(current)
@@ -1191,7 +1272,7 @@ cdef class NativeBCTree:
                                     hot_lu_available = can_hot_lu
                                     continue
 
-                            # Create integer branch children
+                            # Create integer branch children (skip BasisSnap on plunged primary child!)
                             v = _clamp_c(work_x[best_var], work_lb[best_var], work_ub[best_var])
                             fl = floor(v)
                             cl = ceil(v)
@@ -1199,21 +1280,29 @@ cdef class NativeBCTree:
                             f_up = cl - v
                             prefer_up = (best_down_obj > best_up_obj)
 
+                            lo_j = work_lb[best_var]
+                            hi_j = work_ub[best_var]
+                            has_down = (lo_j <= fl + self.primal_tol)
+                            has_up = (hi_j >= cl - self.primal_tol)
+                            has_prim = has_up if prefer_up else has_down
+                            has_sec = has_down if prefer_up else has_up
+                            need_prim_bas = can_hot_lu and has_prim and (not will_plunge)
+                            need_sec_bas = can_hot_lu and has_sec and (not drop_sec_bas)
+
                             bas = NULL
-                            if can_hot_lu:
-                                bas = new BasisSnap(
+                            if need_prim_bas or need_sec_bas:
+                                bas = create_basis_snap(
                                     solver.basis, solver.var_status, solver.m, solver.total_cols,
                                     self.queue.mem_counter_ptr(),
                                 )
-                            sec_bas = <BasisSnap*>NULL if self.queue.should_drop_basis() else bas
-                            down_bas = sec_bas if prefer_up else bas
-                            up_bas = bas if prefer_up else sec_bas
+                            prim_bas = bas if need_prim_bas else <BasisSnap*>NULL
+                            sec_bas = bas if need_sec_bas else <BasisSnap*>NULL
+                            down_bas = sec_bas if prefer_up else prim_bas
+                            up_bas = prim_bas if prefer_up else sec_bas
 
                             c1 = NULL
                             c2 = NULL
-                            lo_j = work_lb[best_var]
-                            hi_j = work_ub[best_var]
-                            if lo_j <= fl + self.primal_tol:
+                            if has_down:
                                 ch_bnd = new BoundDeltaNode(cur_bounds, best_var, lo_j, fl)
                                 c1 = new NativeSearchNode(
                                     self.queue.next_id(), ch_bnd, down_bas,
@@ -1222,7 +1311,7 @@ cdef class NativeBCTree:
                                 )
                                 release_delta(ch_bnd)
                                 ch_bnd = NULL
-                            if hi_j >= cl - self.primal_tol:
+                            if has_up:
                                 ch_bnd = new BoundDeltaNode(cur_bounds, best_var, cl, hi_j)
                                 c2 = new NativeSearchNode(
                                     self.queue.next_id(), ch_bnd, up_bas,
@@ -1247,7 +1336,7 @@ cdef class NativeBCTree:
                         release_node(current)
                         current = NULL
 
-                        if self.queue.is_memory_saving_mode():
+                        if mem_save:
                             if secondary_child != NULL:
                                 local_dfs_stack.push_back(secondary_child)
                             if primary_child != NULL:
@@ -1262,7 +1351,7 @@ cdef class NativeBCTree:
                         else:
                             if secondary_child != NULL:
                                 self.queue.push_owned(secondary_child)
-                            if primary_child != NULL and plunge_depth < self.max_plunge_depth:
+                            if primary_child != NULL and will_plunge:
                                 current = primary_child
                                 plunge_depth += 1
                                 hot_lu_available = can_hot_lu
@@ -1271,7 +1360,21 @@ cdef class NativeBCTree:
                                     self.queue.push_owned(primary_child)
                                 current = NULL
 
-                    # Subtree from this pop_or_wait() is done
+                    # Subtree from this pop_or_wait() is done: flush local batches before returning
+                    if pc_buf_len > 0:
+                        self.pc.record_batch(pc_buf, pc_buf_len)
+                        pc_buf_len = 0
+                    if loc_nodes > 0 or loc_lp_solves > 0 or loc_pruned_bnd > 0 or loc_pruned_inf > 0:
+                        explored = self.stats.flush_worker_batch(
+                            loc_nodes, loc_lp_solves, loc_iters, loc_lp_ns, loc_pruned_bnd, loc_pruned_inf
+                        )
+                        loc_nodes = 0
+                        loc_lp_solves = 0
+                        loc_iters = 0
+                        loc_lp_ns = 0
+                        loc_pruned_bnd = 0
+                        loc_pruned_inf = 0
+                        cached_global_lp = self.stats.get_lp_solves()
                     if cur_bounds != NULL:
                         release_delta(cur_bounds)
                         cur_bounds = NULL
@@ -1284,25 +1387,55 @@ cdef class NativeBCTree:
                     worker_active = False
                     self.queue.mark_worker_finished()
         finally:
-            if cur_bounds != NULL:
-                release_delta(cur_bounds)
-                cur_bounds = NULL
-            if current != NULL:
-                release_node(current)
-                current = NULL
-            while not local_dfs_stack.empty():
-                release_node(local_dfs_stack.back())
-                local_dfs_stack.pop_back()
-            if worker_active:
-                worker_active = False
-                self.queue.mark_worker_finished()
-            if frac_vars != NULL:
-                free(frac_vars)
-            if score_by_var != NULL:
-                free(score_by_var)
-            if ddeg_by_var != NULL:
-                free(ddeg_by_var)
-            if udeg_by_var != NULL:
-                free(udeg_by_var)
-            if rel_by_var != NULL:
-                free(rel_by_var)
+            self._finish_worker_cleanup(
+                pc_buf, pc_buf_len,
+                loc_nodes, loc_lp_solves, loc_iters, loc_lp_ns, loc_pruned_bnd, loc_pruned_inf,
+                cur_bounds, current, local_dfs_stack, worker_active,
+                frac_vars, score_by_var, ddeg_by_var, udeg_by_var, rel_by_var,
+            )
+
+    cdef void _finish_worker_cleanup(
+        self,
+        PcUpdate* pc_buf,
+        int pc_buf_len,
+        int64_t loc_nodes,
+        int64_t loc_lp_solves,
+        int64_t loc_iters,
+        int64_t loc_lp_ns,
+        int64_t loc_pruned_bnd,
+        int64_t loc_pruned_inf,
+        BoundDeltaNode* cur_bounds,
+        NativeSearchNode* current,
+        cpp_deque[NativeSearchNode*]& local_dfs_stack,
+        bint worker_active,
+        int* frac_vars,
+        double* score_by_var,
+        double* ddeg_by_var,
+        double* udeg_by_var,
+        uint8_t* rel_by_var,
+    ) noexcept nogil:
+        if pc_buf_len > 0:
+            self.pc.record_batch(pc_buf, pc_buf_len)
+        if loc_nodes > 0 or loc_lp_solves > 0 or loc_pruned_bnd > 0 or loc_pruned_inf > 0:
+            self.stats.flush_worker_batch(
+                loc_nodes, loc_lp_solves, loc_iters, loc_lp_ns, loc_pruned_bnd, loc_pruned_inf
+            )
+        if cur_bounds != NULL:
+            release_delta(cur_bounds)
+        if current != NULL:
+            release_node(current)
+        while not local_dfs_stack.empty():
+            release_node(local_dfs_stack.back())
+            local_dfs_stack.pop_back()
+        if worker_active:
+            self.queue.mark_worker_finished()
+        if frac_vars != NULL:
+            free(frac_vars)
+        if score_by_var != NULL:
+            free(score_by_var)
+        if ddeg_by_var != NULL:
+            free(ddeg_by_var)
+        if udeg_by_var != NULL:
+            free(udeg_by_var)
+        if rel_by_var != NULL:
+            free(rel_by_var)
