@@ -91,6 +91,11 @@ class ConflictGraph:
     def is_empty(self) -> bool:
         return self._edge_count == 0
 
+    @property
+    def edge_count(self) -> int:
+        """Number of undirected conflict edges (matching Java ConflictGraph.getEdgeCount())."""
+        return self._edge_count // 2
+
     def to_csr_arrays(self) -> tuple[np.ndarray, np.ndarray]:
         """Export conflict graph as flat contiguous int32 CSR arrays (cg_ptr, cg_adj) for C nogil NodePropagator."""
         num_lits = len(self._adj)

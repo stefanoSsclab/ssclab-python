@@ -32,8 +32,10 @@ from .types import (
     GoalType,
     SolutionDetail,
     SolutionType,
+    StrategyProfile,
     VarType,
 )
+from ._core.strategy import FEATURE_NAMES
 
 
 _logger = logging.getLogger("ssclab")
@@ -160,6 +162,9 @@ class MILP:
         self._num_max_simplex: int = 1_000_000_000
         self._num_max_iteration: int = 10_000_000
         self._just_take_feasible_solution: bool = False
+        self._strategy_profile: StrategyProfile = StrategyProfile.AUTO
+        self._dynamic_adaptation: bool = True
+        self._extract_features: bool = False
         self._num_threads: int = MILPThreadsNumber.AUTO.threads
         self._meta: dict[str, Any] = {}
         self._title: str | None = None
@@ -291,6 +296,50 @@ class MILP:
     def just_take_feasible_solution(self) -> bool:
         return self._just_take_feasible_solution
 
+    def set_strategy_profile(self, profile: StrategyProfile | str) -> MILP:
+        if isinstance(profile, str):
+            profile = StrategyProfile[profile.strip().upper()]
+        if not isinstance(profile, StrategyProfile):
+            raise TypeError(f"profile must be a StrategyProfile, got {type(profile).__name__}")
+        self._strategy_profile = profile
+        return self
+
+    @property
+    def strategy_profile(self) -> StrategyProfile:
+        return self._strategy_profile
+
+    def set_dynamic_adaptation(self, enabled: bool) -> MILP:
+        self._dynamic_adaptation = bool(enabled)
+        return self
+
+    @property
+    def dynamic_adaptation(self) -> bool:
+        return self._dynamic_adaptation
+
+    def set_extract_features(self, enabled: bool) -> MILP:
+        self._extract_features = bool(enabled)
+        return self
+
+    def get_last_resolved_profile(self) -> StrategyProfile:
+        return self._last_stats.resolved_profile if self._last_stats is not None else self._strategy_profile
+
+    @property
+    def last_resolved_profile(self) -> StrategyProfile:
+        return self.get_last_resolved_profile()
+
+    def get_last_model_features(self) -> np.ndarray | None:
+        if self._last_stats is None or self._last_stats.model_features is None:
+            return None
+        return self._last_stats.model_features.copy()
+
+    @property
+    def last_model_features(self) -> np.ndarray | None:
+        return self.get_last_model_features()
+
+    @staticmethod
+    def get_model_feature_names() -> tuple[str, ...]:
+        return FEATURE_NAMES
+
     def set_title(self, title: str | None) -> MILP:
         self._title = title
         return self
@@ -359,6 +408,9 @@ class MILP:
             max_lp_iterations=self._num_max_iteration,
             just_take_feasible=self._just_take_feasible_solution,
         )
+        config.strategy_profile = self._strategy_profile
+        config.enable_dynamic_adaptation = self._dynamic_adaptation
+        config.extract_features = self._extract_features
 
         solver = BranchAndCutSolver(canonical_model, config)
         outcome: SolveOutcome = solver.solve()
@@ -385,6 +437,8 @@ class MILP:
 
         self._meta["optimizationDuration"] = _format_duration(elapsed_ms)
         self._meta["numberOfSimplices"] = int(outcome.stats.lp_solves)
+        self._meta["strategyProfile"] = outcome.stats.resolved_profile.name
+        self._meta["dynamicAdaptation"] = bool(outcome.stats.dynamic_adaptation_enabled)
         return self._type_solution
 
     # Pythonic alias

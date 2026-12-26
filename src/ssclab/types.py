@@ -118,6 +118,25 @@ class SolutionType(Enum):
         return self.value
 
 
+class StrategyProfile(Enum):
+    """Algorithmic search strategy profiles for the Branch-and-Cut MILP solver.
+
+    Profiles adjust only algorithmic knobs (cuts, probing, strong branching,
+    plunging, RINS frequency, and node selection balance); numerical tolerances
+    are never modified.
+    """
+
+    AUTO = "AUTO"
+    BALANCED = "BALANCED"
+    CUTS_HEAVY = "CUTS_HEAVY"
+    PRIMAL_HEURISTIC = "PRIMAL_HEURISTIC"
+    FAST_BRANCH = "FAST_BRANCH"
+    STRONG_BRANCH_DEEP = "STRONG_BRANCH_DEEP"
+
+    def __str__(self) -> str:
+        return self.value
+
+
 class FormatType(Enum):
     """Input problem format selector."""
 

@@ -246,13 +246,20 @@ public:
     alignas(64) std::atomic<bool> stop_requested{false};
     std::atomic<bool> has_incumbent{false};
     std::atomic<double> global_cutoff{std::numeric_limits<double>::infinity()};
+    std::atomic<int64_t> incumbent_version{0};
 
     // Write-heavy counters on a separate cache line
     alignas(64) std::atomic<int64_t> approx_bytes{0};
     std::atomic<int> approx_live_nodes{0};
 
-    explicit NativeNodeQueue(bool just_take_feasible)
-        : just_take_feasible_(just_take_feasible) {}
+    explicit NativeNodeQueue(
+        bool just_take_feasible,
+        int base_estimate_period = 5,
+        bool dynamic_adaptation = false
+    )
+        : just_take_feasible_(just_take_feasible),
+          base_estimate_period_(std::max(2, base_estimate_period)),
+          dynamic_adaptation_(dynamic_adaptation) {}
 
     ~NativeNodeQueue() {
         clear_all_unlocked();
@@ -281,6 +288,10 @@ public:
 
     inline double get_global_cutoff() const noexcept {
         return global_cutoff.load(std::memory_order_acquire);
+    }
+
+    inline int64_t get_incumbent_version() const noexcept {
+        return incumbent_version.load(std::memory_order_acquire);
     }
 
     inline int get_live_nodes() const noexcept {
@@ -328,6 +339,8 @@ public:
         double cur = global_cutoff.load(std::memory_order_relaxed);
         if (new_cutoff < cur) {
             global_cutoff.store(new_cutoff, std::memory_order_release);
+            last_incumbent_pop_ = pop_counter_;
+            incumbent_version.fetch_add(1, std::memory_order_release);
         }
     }
 
@@ -387,7 +400,10 @@ private:
     int live_nodes_{0};
     int active_workers_{0};
     int64_t pop_counter_{0};
+    int64_t last_incumbent_pop_{0};
     bool just_take_feasible_{false};
+    int base_estimate_period_{5};
+    bool dynamic_adaptation_{false};
 
     void clear_all_unlocked() {
         for (NativeSearchNode* n : bb_heap_) release_node(n);
@@ -412,11 +428,47 @@ private:
         std::make_heap(h.begin(), h.end(), cmp);
     }
 
+    double peek_best_open_bound_locked() {
+        while (!bb_heap_.empty()) {
+            NativeSearchNode* top = bb_heap_.front();
+            if (top->removed) {
+                std::pop_heap(bb_heap_.begin(), bb_heap_.end(), BestBoundGreater{});
+                release_node(bb_heap_.back());
+                bb_heap_.pop_back();
+                continue;
+            }
+            return top->parent_bound;
+        }
+        return std::numeric_limits<double>::infinity();
+    }
+
     NativeSearchNode* poll_valid_locked() {
-        bool use_est = (!has_incumbent.load(std::memory_order_relaxed))
-                    || just_take_feasible_
-                    || ((pop_counter_ % 5) == 0);
+        bool has_inc = has_incumbent.load(std::memory_order_relaxed);
         double cutoff = global_cutoff.load(std::memory_order_relaxed);
+        bool use_est = false;
+        if (!dynamic_adaptation_) {
+            use_est = (!has_inc)
+                   || just_take_feasible_
+                   || ((pop_counter_ % base_estimate_period_) == 0);
+        } else if (just_take_feasible_) {
+            use_est = true;
+        } else if (!has_inc) {
+            // 90% Best-Estimate + 10% Best-Bound even without incumbent to avoid stalling on infeasible models
+            use_est = (pop_counter_ % 10) != 0;
+        } else {
+            double best_bound = peek_best_open_bound_locked();
+            double rel_gap = (std::isfinite(best_bound) && std::isfinite(cutoff))
+                ? std::max(0.0, (cutoff - best_bound) / (1.0 + std::fabs(cutoff)))
+                : 1.0;
+            int64_t pops_since_inc = pop_counter_ - last_incumbent_pop_;
+            int period = base_estimate_period_;
+            if (rel_gap < 0.02 && pops_since_inc < 200) {
+                period = std::min(16, std::max(2, base_estimate_period_ * 2));
+            } else if ((rel_gap > 0.15 && pops_since_inc > 400) || pops_since_inc > 1000) {
+                period = std::max(2, std::min(base_estimate_period_, std::max(3, (base_estimate_period_ * 2) / 3)));
+            }
+            use_est = (pop_counter_ % period) == 0;
+        }
 
         if (use_est) {
             while (!be_heap_.empty()) {
@@ -710,6 +762,7 @@ struct NativeSharedStats {
     std::atomic<int64_t> strong_branch_iterations{0};
 
     std::atomic<int64_t> next_rins_node{250};
+    int64_t rins_backoff{4};
     std::atomic<bool> rins_running{false};
     std::atomic<bool> hit_max_simplex{false};
 
@@ -728,10 +781,17 @@ struct NativeSharedStats {
         return min_unresolved_bound;
     }
 
+    void configure_rins(int64_t first_node, int64_t backoff) noexcept {
+        next_rins_node.store(std::max<int64_t>(1, first_node), std::memory_order_relaxed);
+        rins_backoff = std::max<int64_t>(2, backoff);
+    }
+
     bool try_claim_rins(int64_t explored) noexcept {
         int64_t target = next_rins_node.load(std::memory_order_relaxed);
         if (explored < target) return false;
-        int64_t next_t = std::max(explored + 250, target * 4);
+        int64_t max_safe = std::numeric_limits<int64_t>::max() / rins_backoff;
+        int64_t scaled = (target > max_safe) ? std::numeric_limits<int64_t>::max() : (target * rins_backoff);
+        int64_t next_t = std::max(explored + 250, scaled);
         if (!next_rins_node.compare_exchange_strong(target, next_t, std::memory_order_acq_rel)) {
             return false;
         }

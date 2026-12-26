@@ -13,7 +13,8 @@ import numpy as np
 from ssclab.config import BasisSnapshot, SolverConfig, SolverStats
 from ssclab.exceptions import SimplexException
 from ssclab.model import MipModel, VAR_BINARY, VAR_CONTINUOUS
-from ssclab.types import SolutionType
+from ssclab.types import SolutionType, StrategyProfile
+from ssclab._core.strategy import BayesianStrategySelector, extract_features
 from ssclab._core._milp_kernels import (
     BoundDelta,
     NodePropagator,
@@ -170,7 +171,6 @@ class BranchAndCutSolver:
         self._conflict_graph = pres.conflict_graph
         self._vub_map = pres.vub_map or {}
         self._pure_integer_objective = p_model.has_pure_integer_objective()
-        self._queue = NodeQueue(self.config.just_take_feasible)
 
         if p_model.num_vars == 0:
             orig_sol = self._post_map.unmap_solution(np.empty(0, dtype=np.float64))
@@ -212,6 +212,35 @@ class BranchAndCutSolver:
         root_lb = p_model.copy_lb()
         root_ub = p_model.copy_ub()
 
+        # 3b. Extract structural + Root-LP features and resolve strategy profile BEFORE Root Cut Loop
+        extracted_features: np.ndarray | None = None
+        if self.config.extract_features or self.config.strategy_profile == StrategyProfile.AUTO:
+            extracted_features = extract_features(
+                self.original_model,
+                p_model,
+                self._conflict_graph,
+                self._vub_map,
+                p_root,
+                self.config,
+            )
+            self.stats.model_features = extracted_features
+
+        if self.config.strategy_profile == StrategyProfile.AUTO:
+            sel = BayesianStrategySelector.select(extracted_features)
+            resolved_profile = sel.profile
+        else:
+            resolved_profile = (
+                self.config.strategy_profile
+                if self.config.strategy_profile is not None
+                else StrategyProfile.BALANCED
+            )
+
+        self.config.apply_profile(resolved_profile)
+        self.stats.resolved_profile = resolved_profile
+        self.stats.dynamic_adaptation_enabled = bool(self.config.enable_dynamic_adaptation)
+        self._next_rins_node = max(1, int(self.config.rins_first_node))
+        self._queue = NodeQueue(self.config.just_take_feasible)
+
         if self.config.enable_heuristics:
             r_cand = try_rounding(
                 p_model, self.original_model, self._post_map, p_root.primal_values, root_lb, root_ub, self.config
@@ -230,10 +259,11 @@ class BranchAndCutSolver:
                 st = SolutionType.FEASIBLE if self.config.just_take_feasible else SolutionType.OPTIMUM
                 return SolveOutcome(st, self._relaxed_values, self._incumbent_values, self.stats)
 
-        # 4. Root Cut Loop (soft cap 120; dynamically extended up to min(600, m) for sparse cuts while bound improves strongly)
+        # 4. Root Cut Loop (profile-scaled soft cap; dynamically extended up to max_hard_root_cuts for sparse cuts)
         root_cuts: list[Cut] = []
-        soft_root_cut_cap = min(120, max(40, p_model.num_rows // 2))
-        hard_root_cut_cap = min(600, max(soft_root_cut_cap, p_model.num_rows))
+        base_soft = min(120, max(40, p_model.num_rows // 2))
+        soft_root_cut_cap = max(20, int(round(base_soft * float(self.config.root_cut_soft_cap_scale))))
+        hard_root_cut_cap = min(int(self.config.max_hard_root_cuts), max(soft_root_cut_cap, p_model.num_rows))
         if self.config.enable_cuts and p_root.basis is not None and p_model.num_rows > 0 and p_model.has_integer_or_binary_vars():
             root_cut_mgr = CutManager(p_model, self.config, self._conflict_graph, self._vub_map, self.stats)
             prev_obj = p_root.obj_val

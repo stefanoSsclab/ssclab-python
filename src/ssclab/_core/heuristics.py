@@ -110,7 +110,7 @@ def try_diving(
     cur_x = x_root_lp[:n].copy()
     cur_snap = snap
 
-    max_depth = min(35, n + 5)
+    max_depth = min(max(10, int(config.root_diving_max_depth)), n + 5)
     for _step in range(max_depth):
         best_var = -1
         min_frac_dist = 1.0

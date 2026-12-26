@@ -87,13 +87,14 @@ cdef extern from "_native_tree.hpp" namespace "ssclab_native" nogil:
     void release_node(NativeSearchNode* nd) noexcept
 
     cdef cppclass NativeNodeQueue:
-        NativeNodeQueue(cpp_bool just_take_feasible) except +
+        NativeNodeQueue(cpp_bool just_take_feasible, int base_estimate_period, cpp_bool dynamic_adaptation) except +
         int64_t next_id() noexcept
         cpp_bool should_drop_basis() noexcept
         cpp_bool is_memory_saving_mode() noexcept
         cpp_bool is_stop_requested() noexcept
         cpp_bool get_has_incumbent() noexcept
         double get_global_cutoff() noexcept
+        int64_t get_incumbent_version() noexcept
         int get_live_nodes() noexcept
         int64_t get_approx_bytes() noexcept
         atomic_int64* mem_counter_ptr() noexcept
@@ -163,6 +164,7 @@ cdef extern from "_native_tree.hpp" namespace "ssclab_native" nogil:
         cpp_bool get_hit_max_simplex() noexcept
         void record_unresolved(double parent_bound) except +
         double get_min_unresolved() except +
+        void configure_rins(int64_t first_node, int64_t backoff) noexcept
         cpp_bool try_claim_rins(int64_t explored) noexcept
         void release_rins() noexcept
         int64_t get_nodes_explored() noexcept
@@ -248,6 +250,9 @@ cdef class NativeBCTree:
     cdef int strong_branch_candidates_tree
     cdef int strong_branch_iter_limit
     cdef int max_plunge_depth
+    cdef bint enable_dynamic_adaptation
+    cdef int64_t rounding_initial_mask_no_inc
+    cdef int64_t rounding_initial_mask_with_inc
     cdef bint has_sos
     cdef bint has_semicont
 
@@ -365,12 +370,23 @@ cdef class NativeBCTree:
         self.strong_branch_candidates_tree = <int>config.strong_branch_candidates_tree
         self.strong_branch_iter_limit = <int>config.strong_branch_iter_limit
         self.max_plunge_depth = <int>config.max_plunge_depth
+        self.enable_dynamic_adaptation = <bint>bool(config.enable_dynamic_adaptation)
+        self.rounding_initial_mask_no_inc = <int64_t>max(0, int(config.rounding_initial_mask_no_inc))
+        self.rounding_initial_mask_with_inc = <int64_t>max(0, int(config.rounding_initial_mask_with_inc))
         self.has_sos = bool(tree_model.sos_constraints)
         self.has_semicont = bool(np.any(p_sc_arr != 0))
 
-        self.queue = new NativeNodeQueue(<cpp_bool>bool(config.just_take_feasible))
+        self.queue = new NativeNodeQueue(
+            <cpp_bool>bool(config.just_take_feasible),
+            <int>max(2, int(config.base_estimate_period)),
+            <cpp_bool>bool(config.enable_dynamic_adaptation),
+        )
         self.pc = new NativePseudoCostTable(self.p_num_vars)
         self.stats = new NativeSharedStats()
+        self.stats.configure_rins(
+            <int64_t>max(1, int(config.rins_first_node)),
+            <int64_t>max(2, int(config.rins_backoff_factor)),
+        )
 
     def __dealloc__(self):
         if self.queue != NULL:
@@ -637,6 +653,34 @@ cdef class NativeBCTree:
         cdef int64_t c_cut_iters = 0
         cdef int64_t c_cut_dt = 0
 
+        # Level B thread-local adaptation state (100% nogil, zero lock contention)
+        cdef bint adaptive = self.enable_dynamic_adaptation
+        cdef bint try_tree_cuts = False
+        cdef bint pruned_by_cuts = False
+        cdef bint cut_effective = False
+        cdef int effective_max_cut_depth = self.max_cut_depth_tree
+        cdef int64_t tree_cut_skip_mask = 0
+        cdef int64_t tree_cut_checks = 0
+        cdef int tree_cut_attempts = 0
+        cdef double tree_cut_eff_ema = 0.25
+        cdef int tree_cut_low_streak = 0
+        cdef int cut_round = 0
+        cdef double obj_before_cuts = 0.0
+        cdef double prev_round_obj = 0.0
+        cdef int64_t cap_mask = 0
+        cdef int max_ext_depth = 0
+
+        cdef int64_t last_seen_inc_ver = self.queue.get_incumbent_version()
+        cdef int64_t cur_inc_ver = 0
+        cdef int64_t ver_before = 0
+        cdef int64_t rounding_mask_no_inc = self.rounding_initial_mask_no_inc
+        cdef int64_t rounding_mask_with_inc = self.rounding_initial_mask_with_inc
+        cdef int64_t active_round_mask = 0
+        cdef int rounding_misses = 0
+        cdef int fast_round_depth = 0
+        cdef int miss_thresh = 0
+        cdef bint round_improved = False
+
         cdef double cutoff = INFINITY
         cdef double obj_val = 0.0
         cdef double c_cut_obj = 0.0
@@ -853,37 +897,82 @@ cdef class NativeBCTree:
                             current = NULL
                             continue
 
-                        # Shallow-depth tree cuts (only depth <= max_cut_depth_tree)
-                        if has_cut_mgr and has_basis and current.depth <= self.max_cut_depth_tree:
-                            with gil:
-                                cut_code, cut_obj, cut_iters, cut_dt = cb_handler.try_tree_cuts(
-                                    solver, cut_mgr, work_x_arr, work_lb_arr, work_ub_arr, work_rc_arr
+                        # Shallow-depth tree cuts (with Level B EMA adaptation — skips GIL when ineffective!)
+                        if has_cut_mgr and has_basis and self.max_cut_rounds_tree > 0:
+                            if adaptive:
+                                try_tree_cuts = (current.depth <= effective_max_cut_depth) and (
+                                    (tree_cut_checks & tree_cut_skip_mask) == 0
                                 )
-                                c_cut_code = <int>cut_code
-                                c_cut_obj = <double>cut_obj
-                                c_cut_iters = <int64_t>cut_iters
-                                c_cut_dt = <int64_t>cut_dt
-                            if c_cut_code > 0:
-                                loc_lp_solves += 1
-                                loc_iters += c_cut_iters
-                                loc_lp_ns += c_cut_dt
-                                if c_cut_code == 1:
-                                    loc_pruned_inf += 1
+                                tree_cut_checks += 1
+                            else:
+                                try_tree_cuts = (current.depth <= self.max_cut_depth_tree)
+
+                            if try_tree_cuts:
+                                obj_before_cuts = obj_val
+                                pruned_by_cuts = False
+                                cut_effective = False
+                                for cut_round in range(self.max_cut_rounds_tree):
+                                    prev_round_obj = obj_val
+                                    with gil:
+                                        cut_code, cut_obj, cut_iters, cut_dt = cb_handler.try_tree_cuts(
+                                            solver, cut_mgr, work_x_arr, work_lb_arr, work_ub_arr, work_rc_arr
+                                        )
+                                        c_cut_code = <int>cut_code
+                                        c_cut_obj = <double>cut_obj
+                                        c_cut_iters = <int64_t>cut_iters
+                                        c_cut_dt = <int64_t>cut_dt
+                                    if c_cut_code <= 0:
+                                        break
+                                    loc_lp_solves += 1
+                                    loc_iters += c_cut_iters
+                                    loc_lp_ns += c_cut_dt
+                                    if c_cut_code == 1:
+                                        loc_pruned_inf += 1
+                                        pruned_by_cuts = True
+                                        cut_effective = True
+                                        break
+                                    elif c_cut_code == 2:
+                                        obj_val = c_cut_obj
+                                        cutoff = self.queue.get_global_cutoff()
+                                        if obj_val >= cutoff - 1e-9:
+                                            loc_pruned_bnd += 1
+                                            pruned_by_cuts = True
+                                            cut_effective = True
+                                            break
+                                        if (obj_val - prev_round_obj) < 1e-5 * (1.0 + fabs(prev_round_obj)):
+                                            break
+                                    else:
+                                        break
+
+                                if adaptive:
+                                    if (not cut_effective) and (obj_val - obj_before_cuts) >= 1e-4 * (1.0 + fabs(obj_before_cuts)):
+                                        cut_effective = True
+                                    tree_cut_attempts += 1
+                                    tree_cut_eff_ema = 0.8 * tree_cut_eff_ema + (0.2 if cut_effective else 0.0)
+                                    if tree_cut_attempts >= 16 and (tree_cut_attempts & 7) == 0:
+                                        if tree_cut_eff_ema < 0.05:
+                                            tree_cut_low_streak += 1
+                                            if effective_max_cut_depth > 1:
+                                                effective_max_cut_depth -= 1
+                                            cap_mask = 31 if tree_cut_low_streak >= 3 else 15
+                                            tree_cut_skip_mask = (tree_cut_skip_mask << 1) | 1
+                                            if tree_cut_skip_mask > cap_mask:
+                                                tree_cut_skip_mask = cap_mask
+                                        elif tree_cut_eff_ema > 0.35:
+                                            tree_cut_low_streak = 0
+                                            tree_cut_skip_mask = 0
+                                            max_ext_depth = self.max_cut_depth_tree + 2
+                                            if max_ext_depth > 10:
+                                                max_ext_depth = 10
+                                            if self.max_cut_depth_tree > 0 and effective_max_cut_depth < max_ext_depth:
+                                                effective_max_cut_depth += 1
+
+                                if pruned_by_cuts:
                                     release_delta(cur_bounds)
                                     cur_bounds = NULL
                                     release_node(current)
                                     current = NULL
                                     continue
-                                elif c_cut_code == 2:
-                                    obj_val = c_cut_obj
-                                    cutoff = self.queue.get_global_cutoff()
-                                    if obj_val >= cutoff - 1e-9:
-                                        loc_pruned_bnd += 1
-                                        release_delta(cur_bounds)
-                                        cur_bounds = NULL
-                                        release_node(current)
-                                        current = NULL
-                                        continue
 
                         # Fast nogil discrete feasibility check
                         checked_orig_cand = False
@@ -901,14 +990,26 @@ cdef class NativeBCTree:
                                 current = NULL
                                 continue
 
-                        # Throttled rounding heuristic (100% nogil!) + periodic RINS
+                        # Throttled rounding heuristic (100% nogil, Level B adaptive backoff + reset on incumbent) + RINS
                         if self.enable_heuristics:
                             has_inc = self.queue.get_has_incumbent()
-                            run_round = (
-                                ((not has_inc) and (current.depth <= 12 or (local_nodes & 3) == 0))
-                                or (has_inc and (current.depth <= 6 or (local_nodes & 7) == 0))
-                            )
+                            if not adaptive:
+                                run_round = (
+                                    ((not has_inc) and (current.depth <= 12 or (local_nodes & 3) == 0))
+                                    or (has_inc and (current.depth <= 6 or (local_nodes & 7) == 0))
+                                )
+                            else:
+                                cur_inc_ver = self.queue.get_incumbent_version()
+                                if cur_inc_ver != last_seen_inc_ver:
+                                    last_seen_inc_ver = cur_inc_ver
+                                    rounding_misses = 0
+                                    rounding_mask_with_inc = self.rounding_initial_mask_with_inc
+                                active_round_mask = rounding_mask_with_inc if has_inc else rounding_mask_no_inc
+                                fast_round_depth = 4 if has_inc else 8
+                                run_round = (current.depth <= fast_round_depth) or ((local_nodes & active_round_mask) == 0)
+
                             if run_round and n > 0:
+                                ver_before = self.queue.get_incumbent_version()
                                 round_strat = try_rounding_c(
                                     work_x, n, self.p_var_type, self.p_is_semicont, self.p_semi_lower,
                                     work_lb, work_ub, self.p_up_locks, self.p_down_locks,
@@ -921,9 +1022,11 @@ cdef class NativeBCTree:
                                     self.primal_tol, self.feas_check_tol, self.int_tol,
                                     cand_buf, orig_cand,
                                 )
+                                round_improved = False
                                 if round_strat > 0:
                                     with gil:
                                         cb_handler.submit_heuristic_orig(orig_cand_arr)
+                                    round_improved = (self.queue.get_incumbent_version() > ver_before)
                                     cutoff = self.queue.get_global_cutoff()
                                     if obj_val >= cutoff - 1e-9 or self.queue.is_stop_requested():
                                         release_delta(cur_bounds)
@@ -931,6 +1034,30 @@ cdef class NativeBCTree:
                                         release_node(current)
                                         current = NULL
                                         continue
+                                if adaptive:
+                                    if round_improved:
+                                        rounding_misses = 0
+                                        if has_inc:
+                                            rounding_mask_with_inc = rounding_mask_with_inc >> 1
+                                            if rounding_mask_with_inc < 1:
+                                                rounding_mask_with_inc = 1
+                                        else:
+                                            rounding_mask_no_inc = rounding_mask_no_inc >> 1
+                                            if rounding_mask_no_inc < 1:
+                                                rounding_mask_no_inc = 1
+                                    else:
+                                        rounding_misses += 1
+                                        miss_thresh = 16 if has_inc else 24
+                                        if rounding_misses >= miss_thresh:
+                                            rounding_misses = 0
+                                            if has_inc:
+                                                rounding_mask_with_inc = (rounding_mask_with_inc << 1) | 1
+                                                if rounding_mask_with_inc > 63:
+                                                    rounding_mask_with_inc = 63
+                                            else:
+                                                rounding_mask_no_inc = (rounding_mask_no_inc << 1) | 1
+                                                if rounding_mask_no_inc > 63:
+                                                    rounding_mask_no_inc = 63
 
                             if (
                                 self.enable_rins

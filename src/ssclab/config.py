@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import math
 import numpy as np
 
-from .types import Epsilon
+from .types import Epsilon, StrategyProfile
 
 
 def _resolve_eps(value: Epsilon | float | None, default: float) -> float:
@@ -77,6 +77,138 @@ class SolverConfig:
     strong_branch_iter_limit: int = 50
     max_plunge_depth: int = 24
 
+    strategy_profile: StrategyProfile = StrategyProfile.AUTO
+    enable_dynamic_adaptation: bool = True
+    extract_features: bool = False
+
+    root_cut_soft_cap_scale: float = 1.0
+    max_hard_root_cuts: int = 600
+    rins_first_node: int = 250
+    rins_backoff_factor: int = 4
+    root_diving_max_depth: int = 35
+    base_estimate_period: int = 5
+    rounding_initial_mask_no_inc: int = 3
+    rounding_initial_mask_with_inc: int = 7
+
+    def apply_profile(self, profile: StrategyProfile | None) -> None:
+        """Apply algorithmic parameters for the given StrategyProfile.
+
+        Never modifies numerical tolerances, thread count, simplex/iteration limits,
+        just_take_feasible, or enable_dynamic_adaptation.
+        """
+        if profile is None or profile == StrategyProfile.AUTO:
+            return
+        if profile == StrategyProfile.BALANCED:
+            self.max_cut_rounds_root = 20
+            self.max_cuts_per_round_root = 30
+            self.min_cut_efficacy_root = 1e-4
+            self.root_cut_soft_cap_scale = 1.0
+            self.max_hard_root_cuts = 600
+            self.max_cut_rounds_tree = 1
+            self.max_cut_depth_tree = 4
+            self.max_cuts_per_round_tree = 8
+            self.min_cut_efficacy_tree = 1e-3
+            self.enable_root_probing = True
+            self.reliability_threshold = 4
+            self.strong_branch_candidates_root = 8
+            self.strong_branch_candidates_tree = 4
+            self.strong_branch_iter_limit = 50
+            self.max_plunge_depth = 24
+            self.rins_first_node = 250
+            self.rins_backoff_factor = 4
+            self.root_diving_max_depth = 35
+            self.base_estimate_period = 5
+            self.rounding_initial_mask_no_inc = 3
+            self.rounding_initial_mask_with_inc = 7
+        elif profile == StrategyProfile.CUTS_HEAVY:
+            self.max_cut_rounds_root = 35
+            self.max_cuts_per_round_root = 45
+            self.min_cut_efficacy_root = 5e-5
+            self.root_cut_soft_cap_scale = 1.5
+            self.max_hard_root_cuts = 800
+            self.max_cut_rounds_tree = 2
+            self.max_cut_depth_tree = 7
+            self.max_cuts_per_round_tree = 12
+            self.min_cut_efficacy_tree = 5e-4
+            self.enable_root_probing = True
+            self.reliability_threshold = 4
+            self.strong_branch_candidates_root = 8
+            self.strong_branch_candidates_tree = 4
+            self.strong_branch_iter_limit = 50
+            self.max_plunge_depth = 20
+            self.rins_first_node = 300
+            self.rins_backoff_factor = 4
+            self.root_diving_max_depth = 35
+            self.base_estimate_period = 8
+            self.rounding_initial_mask_no_inc = 3
+            self.rounding_initial_mask_with_inc = 7
+        elif profile == StrategyProfile.PRIMAL_HEURISTIC:
+            self.max_cut_rounds_root = 12
+            self.max_cuts_per_round_root = 25
+            self.min_cut_efficacy_root = 2e-4
+            self.root_cut_soft_cap_scale = 0.8
+            self.max_hard_root_cuts = 500
+            self.max_cut_rounds_tree = 1
+            self.max_cut_depth_tree = 2
+            self.max_cuts_per_round_tree = 6
+            self.min_cut_efficacy_tree = 2e-3
+            self.enable_root_probing = True
+            self.reliability_threshold = 3
+            self.strong_branch_candidates_root = 6
+            self.strong_branch_candidates_tree = 3
+            self.strong_branch_iter_limit = 40
+            self.max_plunge_depth = 36
+            self.rins_first_node = 100
+            self.rins_backoff_factor = 3
+            self.root_diving_max_depth = 60
+            self.base_estimate_period = 2
+            self.rounding_initial_mask_no_inc = 1
+            self.rounding_initial_mask_with_inc = 3
+        elif profile == StrategyProfile.FAST_BRANCH:
+            self.max_cut_rounds_root = 6
+            self.max_cuts_per_round_root = 15
+            self.min_cut_efficacy_root = 5e-4
+            self.root_cut_soft_cap_scale = 0.5
+            self.max_hard_root_cuts = 300
+            self.max_cut_rounds_tree = 0
+            self.max_cut_depth_tree = 0
+            self.max_cuts_per_round_tree = 4
+            self.min_cut_efficacy_tree = 2e-3
+            self.enable_root_probing = False
+            self.reliability_threshold = 2
+            self.strong_branch_candidates_root = 4
+            self.strong_branch_candidates_tree = 2
+            self.strong_branch_iter_limit = 25
+            self.max_plunge_depth = 32
+            self.rins_first_node = 500
+            self.rins_backoff_factor = 4
+            self.root_diving_max_depth = 25
+            self.base_estimate_period = 5
+            self.rounding_initial_mask_no_inc = 3
+            self.rounding_initial_mask_with_inc = 7
+        elif profile == StrategyProfile.STRONG_BRANCH_DEEP:
+            self.max_cut_rounds_root = 20
+            self.max_cuts_per_round_root = 30
+            self.min_cut_efficacy_root = 1e-4
+            self.root_cut_soft_cap_scale = 1.0
+            self.max_hard_root_cuts = 600
+            self.max_cut_rounds_tree = 1
+            self.max_cut_depth_tree = 4
+            self.max_cuts_per_round_tree = 8
+            self.min_cut_efficacy_tree = 1e-3
+            self.enable_root_probing = True
+            self.reliability_threshold = 8
+            self.strong_branch_candidates_root = 14
+            self.strong_branch_candidates_tree = 6
+            self.strong_branch_iter_limit = 80
+            self.max_plunge_depth = 16
+            self.rins_first_node = 250
+            self.rins_backoff_factor = 4
+            self.root_diving_max_depth = 35
+            self.base_estimate_period = 6
+            self.rounding_initial_mask_no_inc = 3
+            self.rounding_initial_mask_with_inc = 7
+
     def for_rins_sub_mip(self, max_simplexes: int) -> SolverConfig:
         """Create a lightweight single-threaded config for a bounded RINS sub-MIP solve."""
         return SolverConfig(
@@ -97,6 +229,9 @@ class SolverConfig:
             enable_strong_branching=False,
             enable_rins=False,
             enable_root_probing=False,
+            strategy_profile=StrategyProfile.BALANCED,
+            enable_dynamic_adaptation=False,
+            extract_features=False,
         )
 
     @classmethod
@@ -168,6 +303,10 @@ class SolverStats:
 
     max_primal_residual: float = 0.0
     max_dual_residual: float = 0.0
+
+    resolved_profile: StrategyProfile = StrategyProfile.BALANCED
+    dynamic_adaptation_enabled: bool = False
+    model_features: np.ndarray | None = None
 
     def record_residual(self, primal_res: float, dual_res: float) -> None:
         if primal_res > self.max_primal_residual:

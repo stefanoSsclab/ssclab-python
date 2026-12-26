@@ -31,10 +31,11 @@ from .types import (
     SolutionDetail,
     SolutionType,
     SosType,
+    StrategyProfile,
     VarType,
 )
 
-__version__ = "1.2.0"
+__version__ = "2.1.0"
 
 __all__ = [
     "__version__",
@@ -71,6 +72,7 @@ __all__ = [
     "SosConstraint",
     "SosGroup",
     "SosType",
+    "StrategyProfile",
     "VarType",
     "Variable",
 ]
