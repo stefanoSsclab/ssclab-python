@@ -3,6 +3,8 @@ from Cython.Build import cythonize
 import numpy as np
 import sys
 
+sys.setrecursionlimit(max(sys.getrecursionlimit(), 5000))
+
 extra_compile_args = ["/O2"] if sys.platform == "win32" else ["-O3"]
 cpp17_compile_args = ["/O2", "/std:c++17", "/EHsc"] if sys.platform == "win32" else ["-O3", "-std=c++17"]
 numpy_includes = [np.get_include()]
