@@ -47,16 +47,24 @@ cdef inline void _unmap_solution_c(
     const double* presolved_x,
     const int* orig_to_presolved,
     const double* orig_fixed_values,
+    const int* sub_elim,
+    const int* sub_keep,
+    const double* sub_alpha,
+    const double* sub_beta,
+    int sub_count,
     double* orig_x,
     int orig_num_vars,
 ) noexcept nogil:
-    cdef int j, pj
+    cdef int j, pj, k
     for j in range(orig_num_vars):
         pj = orig_to_presolved[j]
         if pj >= 0 and presolved_x != NULL:
             orig_x[j] = presolved_x[pj]
         else:
             orig_x[j] = orig_fixed_values[j]
+    if sub_count > 0 and sub_elim != NULL:
+        for k in range(sub_count - 1, -1, -1):
+            orig_x[sub_elim[k]] = sub_alpha[k] * orig_x[sub_keep[k]] + sub_beta[k]
 
 
 cdef inline bint _verify_feasibility_c(
@@ -143,14 +151,27 @@ def unmap_solution_fast(
     int[::1] orig_to_presolved,
     double[::1] orig_fixed_values,
     int orig_num_vars,
+    int[::1] sub_elim=None,
+    int[::1] sub_keep=None,
+    double[::1] sub_alpha=None,
+    double[::1] sub_beta=None,
 ):
     cdef cnp.ndarray[cnp.float64_t, ndim=1] orig_x = np.empty(orig_num_vars, dtype=np.float64)
     if orig_num_vars <= 0:
         return orig_x
     cdef double* p_ptr = &presolved_x[0] if presolved_x is not None and presolved_x.shape[0] > 0 else NULL
+    cdef int sub_count = <int>sub_elim.shape[0] if sub_elim is not None else 0
+    cdef const int* se_ptr = &sub_elim[0] if sub_count > 0 else NULL
+    cdef const int* sk_ptr = &sub_keep[0] if sub_count > 0 else NULL
+    cdef const double* sa_ptr = &sub_alpha[0] if sub_count > 0 else NULL
+    cdef const double* sb_ptr = &sub_beta[0] if sub_count > 0 else NULL
     cdef double[::1] orig_view = orig_x
     with nogil:
-        _unmap_solution_c(p_ptr, &orig_to_presolved[0], &orig_fixed_values[0], &orig_view[0], orig_num_vars)
+        _unmap_solution_c(
+            p_ptr, &orig_to_presolved[0], &orig_fixed_values[0],
+            se_ptr, sk_ptr, sa_ptr, sb_ptr, sub_count,
+            &orig_view[0], orig_num_vars,
+        )
     return orig_x
 
 
@@ -295,6 +316,11 @@ cdef int try_rounding_c(
     const int* down_locks,
     const int* orig_to_presolved,
     const double* orig_fixed_values,
+    const int* sub_elim,
+    const int* sub_keep,
+    const double* sub_alpha,
+    const double* sub_beta,
+    int sub_count,
     int o_num_vars,
     int o_num_rows,
     const double* o_lb,
@@ -331,7 +357,11 @@ cdef int try_rounding_c(
                 val = sl if val >= 0.5 * sl else 0.0
         cand_buf[j] = val
 
-    _unmap_solution_c(cand_buf, orig_to_presolved, orig_fixed_values, orig_out, o_num_vars)
+    _unmap_solution_c(
+        cand_buf, orig_to_presolved, orig_fixed_values,
+        sub_elim, sub_keep, sub_alpha, sub_beta, sub_count,
+        orig_out, o_num_vars,
+    )
     _snap_integers_c(orig_out, o_var_type, o_is_semicont, o_num_vars)
     ok = _verify_feasibility_c(
         orig_out, o_num_vars, o_num_rows,
@@ -358,7 +388,11 @@ cdef int try_rounding_c(
                 val = _clamp_c(rv, node_lb[j], node_ub[j])
         cand_buf[j] = val
 
-    _unmap_solution_c(cand_buf, orig_to_presolved, orig_fixed_values, orig_out, o_num_vars)
+    _unmap_solution_c(
+        cand_buf, orig_to_presolved, orig_fixed_values,
+        sub_elim, sub_keep, sub_alpha, sub_beta, sub_count,
+        orig_out, o_num_vars,
+    )
     _snap_integers_c(orig_out, o_var_type, o_is_semicont, o_num_vars)
     ok = _verify_feasibility_c(
         orig_out, o_num_vars, o_num_rows,
@@ -400,6 +434,10 @@ def try_rounding_fast(
     double primal_tol,
     double feas_check_tol,
     double int_tol,
+    int[::1] sub_elim=None,
+    int[::1] sub_keep=None,
+    double[::1] sub_alpha=None,
+    double[::1] sub_beta=None,
 ):
     """Run nearest-integer and lock-guided rounding + unmap + snap + feasibility check in C nogil.
     Returns (orig_cand, strategy_used) where strategy_used is 1, 2, or 0 if neither succeeded.
@@ -413,10 +451,12 @@ def try_rounding_fast(
     if cand == NULL:
         raise MemoryError()
 
-    cdef int j
     cdef int strategy = 0
-    cdef double val, rv, sl
-    cdef bint ok
+    cdef int sub_count = <int>sub_elim.shape[0] if sub_elim is not None else 0
+    cdef const int* se_ptr = &sub_elim[0] if sub_count > 0 else NULL
+    cdef const int* sk_ptr = &sub_keep[0] if sub_count > 0 else NULL
+    cdef const double* sa_ptr = &sub_alpha[0] if sub_count > 0 else NULL
+    cdef const double* sb_ptr = &sub_beta[0] if sub_count > 0 else NULL
     cdef const int* o_ci_ptr = &o_csr_col_idx[0] if o_csr_col_idx.shape[0] > 0 else NULL
     cdef const double* o_cv_ptr = &o_csr_val[0] if o_csr_val.shape[0] > 0 else NULL
     cdef const double* o_lhs_ptr = &o_row_lhs[0] if o_num_rows > 0 else NULL
@@ -424,55 +464,18 @@ def try_rounding_fast(
 
     try:
         with nogil:
-            # Strategy 1: nearest integer rounding
-            for j in range(p_num_vars):
-                val = x_lp[j]
-                if p_var_type[j] != VAR_CONTINUOUS:
-                    val = _clamp_c(rint(val), node_lb[j], node_ub[j])
-                if p_is_semicont[j] != 0:
-                    sl = p_semi_lower[j]
-                    if val < sl - primal_tol:
-                        val = sl if val >= 0.5 * sl else 0.0
-                cand[j] = val
-
-            _unmap_solution_c(cand, &orig_to_presolved[0], &orig_fixed_values[0], &orig_view[0], o_num_vars)
-            _snap_integers_c(&orig_view[0], &o_var_type[0], &o_is_semicont[0], o_num_vars)
-            ok = _verify_feasibility_c(
-                &orig_view[0], o_num_vars, o_num_rows,
+            strategy = try_rounding_c(
+                &x_lp[0], p_num_vars, &p_var_type[0], &p_is_semicont[0], &p_semi_lower[0],
+                &node_lb[0], &node_ub[0], &up_locks[0], &down_locks[0],
+                &orig_to_presolved[0], &orig_fixed_values[0],
+                se_ptr, sk_ptr, sa_ptr, sb_ptr, sub_count,
+                o_num_vars, o_num_rows,
                 &o_lb[0], &o_ub[0], &o_var_type[0], &o_is_semicont[0],
                 &o_semi_lower[0], &o_semi_upper[0],
                 &o_csr_row_ptr[0], o_ci_ptr, o_cv_ptr, o_lhs_ptr, o_rhs_ptr,
-                feas_check_tol, int_tol,
+                primal_tol, feas_check_tol, int_tol,
+                cand, &orig_view[0],
             )
-            if ok:
-                strategy = 1
-            else:
-                # Strategy 2: lock-guided rounding
-                for j in range(p_num_vars):
-                    val = x_lp[j]
-                    if p_var_type[j] != VAR_CONTINUOUS:
-                        rv = rint(val)
-                        if fabs(val - rv) <= int_tol:
-                            val = rv
-                        elif up_locks[j] < down_locks[j]:
-                            val = _clamp_c(ceil(val), node_lb[j], node_ub[j])
-                        elif down_locks[j] < up_locks[j]:
-                            val = _clamp_c(floor(val), node_lb[j], node_ub[j])
-                        else:
-                            val = _clamp_c(rv, node_lb[j], node_ub[j])
-                    cand[j] = val
-
-                _unmap_solution_c(cand, &orig_to_presolved[0], &orig_fixed_values[0], &orig_view[0], o_num_vars)
-                _snap_integers_c(&orig_view[0], &o_var_type[0], &o_is_semicont[0], o_num_vars)
-                ok = _verify_feasibility_c(
-                    &orig_view[0], o_num_vars, o_num_rows,
-                    &o_lb[0], &o_ub[0], &o_var_type[0], &o_is_semicont[0],
-                    &o_semi_lower[0], &o_semi_upper[0],
-                    &o_csr_row_ptr[0], o_ci_ptr, o_cv_ptr, o_lhs_ptr, o_rhs_ptr,
-                    feas_check_tol, int_tol,
-                )
-                if ok:
-                    strategy = 2
     finally:
         free(cand)
 

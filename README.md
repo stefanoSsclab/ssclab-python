@@ -22,7 +22,7 @@ pip install ssc-lp
 
 - **Compiled Cython (`nogil`) Core**: Sparse CSR/CSC matrix engine, Sparse Markowitz LU factorization, Revised Dual Simplex, Cutting Plane separation, and Branch-and-Cut hot-path kernels compiled to native C machine code with only `numpy` as a runtime dependency.
 - **LP & Exact Dual Solutions**: Presolve, automatic scaling, and original-space dual recovery (shadow prices, reduced costs, dual constraints, and strong duality).
-- **Full MILP Branch-and-Cut**: Integer, binary, semi-continuous (`sec`), semi-integer, and all 8 **Special Ordered Sets (`SOS1` / `SOS2`)** variants, with cutting planes, primal heuristics, LP relaxation access, and true multi-core parallelism (`MILPThreadsNumber`).
+- **Full MILP Branch-and-Cut**: Integer, binary, semi-continuous (`sec`), semi-integer, and all 8 **Special Ordered Sets (`SOS1` / `SOS2`)** variants, with cutting planes, primal heuristics, LP relaxation access, true multi-core parallelism (`MILPThreadsNumber`), **automatic Bayesian strategy selection (`StrategyProfile.AUTO` by default)**, and **online dynamic Branch-and-Cut adaptation** in native C++17 `nogil` (adaptive rounding, EMA-throttled tree cuts, and gap-aware Best-Bound/Best-Estimate balance, with zero extra runtime dependencies and untouched numerical tolerances).
 - **4 Input Formats**:
   - **Text** (algebraic syntax with double constraints `a <= expr <= b`, bracketed math expressions `[...]`, inline bounds, and wildcards `x*` / `ALL`)
   - **JSON** (`JsonProblem` / Python `dict` / `.json` file)
@@ -63,22 +63,27 @@ if status == SolutionType.OPTIMAL:
     )
 ```
 
-### 2. Multi-Threaded Mixed-Integer Linear Programming (`MILP`) from MPS
+### 2. Multi-Threaded Mixed-Integer Linear Programming (`MILP`) with `StrategyProfile`
 
 ```python
 from pathlib import Path
-from ssclab import MILP, MILPThreadsNumber, SolutionType
+from ssclab import MILP, MILPThreadsNumber, SolutionType, StrategyProfile
 
+# StrategyProfile.AUTO and online dynamic adaptation are enabled by default
 milp = (
     MILP.from_mps_file(Path("problem.mps"))
     .set_threads_number(MILPThreadsNumber.N_4)
+    # Optional manual override: BALANCED, CUTS_HEAVY, PRIMAL_HEURISTIC, FAST_BRANCH, STRONG_BRANCH_DEEP
+    # .set_strategy_profile(StrategyProfile.CUTS_HEAVY)
+    # .set_dynamic_adaptation(True)
 )
 status = milp.resolve()
 
 if status == SolutionType.OPTIMAL:
-    print("Integer optimum:", milp.solution.value)
-    print("LP relaxation:  ", milp.relaxed_solution.value)
-    print("Solver stats:   ", milp.stats)
+    print("Integer optimum :", milp.solution.value)
+    print("LP relaxation   :", milp.relaxed_solution.value)
+    print("Resolved profile:", milp.last_resolved_profile)
+    print("Solver stats    :", milp.stats)
 ```
 
 ### 3. Programmatic Matrix Format with Custom-Ordered `SOS2`

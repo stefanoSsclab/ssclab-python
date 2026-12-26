@@ -80,14 +80,36 @@ cdef inline double _dot_normalized_cuts(
     return dot
 
 
+class _LotSizingRow:
+    __slots__ = ("row_idx", "s_next", "vub_cols", "vub_coeffs", "pos_cols", "pos_coeffs", "demand")
+
+    def __init__(self, int row_idx, int s_next, list vub_cols, list vub_coeffs, list pos_cols, list pos_coeffs, double demand):
+        self.row_idx = row_idx
+        self.s_next = s_next
+        self.vub_cols = vub_cols
+        self.vub_coeffs = vub_coeffs
+        self.pos_cols = pos_cols
+        self.pos_coeffs = pos_coeffs
+        self.demand = demand
+
+
+class _LotSizingChain:
+    __slots__ = ("rows", "link_stock")
+
+    def __init__(self, list rows, list link_stock):
+        self.rows = rows
+        self.link_stock = link_stock
+
+
 cdef class CutManager:
-    """Generates, validates, scores, and filters GMI, MIR, Cover, Clique, and Flow Cover cuts."""
+    """Generates, validates, scores, and filters GMI, MIR, Cover, Clique, Flow Cover, and Lot-Sizing cuts."""
 
     cdef object model
     cdef object config
     cdef object conflict_graph
     cdef object vub_map
     cdef object stats
+    cdef list lot_sizing_chains
 
     cdef int num_vars
     cdef int num_rows
@@ -112,6 +134,7 @@ cdef class CutManager:
         self.conflict_graph = conflict_graph
         self.vub_map = vub_map
         self.stats = stats
+        self.lot_sizing_chains = []
 
         self.num_vars = <int>model.num_vars
         self.num_rows = <int>model.num_rows
@@ -153,6 +176,8 @@ cdef class CutManager:
                                 all_int = False
                                 break
                 self.is_int_row[i] = 1 if all_int else 0
+            if self.vub_map:
+                self.lot_sizing_chains = self._detect_lot_sizing_chains()
 
     def __dealloc__(self):
         if self.alpha_buf != NULL: free(self.alpha_buf)
@@ -235,6 +260,8 @@ cdef class CutManager:
                 self._generate_clique_cuts(&x_arr[0], &lb_arr[0], &ub_arr[0], min_efficacy, candidates)
             if self.vub_map:
                 self._generate_flow_cover_cuts(&x_arr[0], &lb_arr[0], &ub_arr[0], min_efficacy, candidates)
+                if self.lot_sizing_chains:
+                    self._generate_lot_sizing_cuts(&x_arr[0], &lb_arr[0], &ub_arr[0], min_efficacy, candidates)
 
         self.stats.cuts_generated += len(candidates)
         selected = self._select_and_filter(candidates, max_cuts, min_efficacy)
@@ -389,6 +416,7 @@ cdef class CutManager:
         list out,
     ):
         cdef int i, rlen
+        cdef bint has_vubs = bool(self.vub_map)
         cdef const double[::1] rlhs = self.model.row_lhs
         cdef const double[::1] rrhs = self.model.row_rhs
         cdef const int[::1] rcols
@@ -404,11 +432,17 @@ cdef class CutManager:
             rvals = vals_arr
             if not isinf(rrhs[i]):
                 self._try_mir_on_row(&rcols[0], &rvals[0], rlen, 1.0, rrhs[i], x_lp, node_lb, node_ub, min_efficacy, out)
+                if has_vubs:
+                    self._try_vub_mir_on_row(&rcols[0], &rvals[0], rlen, 1.0, rrhs[i], x_lp, node_lb, node_ub, min_efficacy, out)
             if not isinf(rlhs[i]):
                 self._try_mir_on_row(&rcols[0], &rvals[0], rlen, -1.0, -rlhs[i], x_lp, node_lb, node_ub, min_efficacy, out)
+                if has_vubs:
+                    self._try_vub_mir_on_row(&rcols[0], &rvals[0], rlen, -1.0, -rlhs[i], x_lp, node_lb, node_ub, min_efficacy, out)
 
         if is_root and self.num_rows >= 2 and self.num_vars > 0:
             self._generate_aggregated_mir_cuts(x_lp, node_lb, node_ub, min_efficacy, out)
+            if has_vubs:
+                self._generate_path_flow_mir_cuts(x_lp, node_lb, node_ub, min_efficacy, out)
 
     cdef void _generate_aggregated_mir_cuts(
         self,
@@ -569,12 +603,237 @@ cdef class CutManager:
                                         agg_cols, agg_vals, c, 1.0, agg_rhs,
                                         x_lp, node_lb, node_ub, min_efficacy, out
                                     )
+                                    if self.vub_map:
+                                        self._try_vub_mir_on_row(
+                                            agg_cols, agg_vals, c, 1.0, agg_rhs,
+                                            x_lp, node_lb, node_ub, min_efficacy, out
+                                        )
                                 if pairs_tried >= max_pairs:
                                     break
                             if pairs_tried >= max_pairs:
                                 break
         finally:
             free(tight_flags)
+
+    cdef void _generate_path_flow_mir_cuts(
+        self,
+        const double* x_lp,
+        const double* node_lb,
+        const double* node_ub,
+        double min_efficacy,
+        list out,
+    ):
+        """Multi-row flow/inventory path aggregation + VUB-MIR / Flow Cover at root."""
+        cdef int m = self.num_rows
+        cdef int n = self.num_vars
+        if m < 2 or m > 3000 or n <= 0 or not self.vub_map:
+            return
+
+        cdef const double[::1] rlhs = self.model.row_lhs
+        cdef const double[::1] rrhs = self.model.row_rhs
+        cdef const signed char[::1] vtype = self.model.var_type
+        csr_row_ptr_arr, csr_col_idx_arr, csr_val_arr = self.model.get_csr_arrays()
+        csc_col_ptr_arr, csc_col_rows_arr = self.model.get_propagation_csc(m, 48)
+        if csr_col_idx_arr.shape[0] == 0 or csc_col_rows_arr.shape[0] == 0:
+            return
+
+        cdef const int[::1] row_ptr = csr_row_ptr_arr
+        cdef const int[::1] col_idx = csr_col_idx_arr
+        cdef const double[::1] col_val = csr_val_arr
+        cdef const int[::1] csc_ptr = csc_col_ptr_arr
+        cdef const int[::1] csc_rows = csc_col_rows_arr
+
+        cdef unsigned char* is_vub_row = <unsigned char*>calloc(m, sizeof(unsigned char))
+        cdef unsigned char* tight_flags = <unsigned char*>calloc(m, sizeof(unsigned char))
+        cdef double* agg_dense = <double*>calloc(n, sizeof(double))
+        cdef int* agg_idx = <int*>malloc(n * sizeof(int))
+        cdef unsigned char* agg_in = <unsigned char*>calloc(n, sizeof(unsigned char))
+        cdef int* row_stamp = <int*>calloc(m, sizeof(int))
+        if (
+            is_vub_row == NULL or tight_flags == NULL or agg_dense == NULL
+            or agg_idx == NULL or agg_in == NULL or row_stamp == NULL
+        ):
+            if is_vub_row != NULL: free(is_vub_row)
+            if tight_flags != NULL: free(tight_flags)
+            if agg_dense != NULL: free(agg_dense)
+            if agg_idx != NULL: free(agg_idx)
+            if agg_in != NULL: free(agg_in)
+            if row_stamp != NULL: free(row_stamp)
+            return
+
+        cdef int r1, r2, s1, e1, s2, e2, k, p, q, t, step, pass_sign
+        cdef int cnt, clean, col, j, link_var, chosen_r2, cur_stamp = 0
+        cdef int total_steps = 0, max_total_steps = 5000, max_path_len = 12
+        cdef bint b0, b1
+        cdef double act, slack, s1_val, agg_rhs, a, prio, best_prio
+        cdef double a1, raw_a2, s2_val, b2_val, mult, chosen_s2, chosen_b2, chosen_mult, add_v, val
+        cdef int a_cols[64]
+        cdef double a_vals[64]
+
+        try:
+            for r1 in range(m):
+                s1 = row_ptr[r1]
+                e1 = row_ptr[r1 + 1]
+                if e1 - s1 < 2 or e1 - s1 > 48:
+                    continue
+                if e1 - s1 == 2:
+                    b0 = (vtype[col_idx[s1]] == VAR_BINARY)
+                    b1 = (vtype[col_idx[s1 + 1]] == VAR_BINARY)
+                    if b0 != b1:
+                        is_vub_row[r1] = 1
+                        continue
+                act = 0.0
+                for k in range(s1, e1):
+                    act += col_val[k] * x_lp[col_idx[k]]
+                if not isinf(rrhs[r1]):
+                    slack = rrhs[r1] - act
+                    if slack >= -1e-4 * (1.0 + fabs(rrhs[r1])) and slack <= 1e-3 * (1.0 + fabs(rrhs[r1])):
+                        tight_flags[r1] |= 1
+                if not isinf(rlhs[r1]):
+                    slack = act - rlhs[r1]
+                    if slack >= -1e-4 * (1.0 + fabs(rlhs[r1])) and slack <= 1e-3 * (1.0 + fabs(rlhs[r1])):
+                        tight_flags[r1] |= 2
+
+            for r1 in range(m):
+                if total_steps >= max_total_steps:
+                    break
+                if is_vub_row[r1] or tight_flags[r1] == 0:
+                    continue
+                s1 = row_ptr[r1]
+                e1 = row_ptr[r1 + 1]
+
+                for pass_sign in range(2):
+                    if total_steps >= max_total_steps:
+                        break
+                    if pass_sign == 0:
+                        if (tight_flags[r1] & 1) == 0:
+                            continue
+                        s1_val = 1.0
+                        agg_rhs = rrhs[r1]
+                    else:
+                        if (tight_flags[r1] & 2) == 0:
+                            continue
+                        s1_val = -1.0
+                        agg_rhs = -rlhs[r1]
+
+                    cur_stamp += 1
+                    row_stamp[r1] = cur_stamp
+                    cnt = 0
+                    for k in range(s1, e1):
+                        col = col_idx[k]
+                        agg_in[col] = 1
+                        agg_idx[cnt] = col
+                        cnt += 1
+                        agg_dense[col] = s1_val * col_val[k]
+
+                    for step in range(max_path_len):
+                        if total_steps >= max_total_steps:
+                            break
+                        link_var = -1
+                        best_prio = -1.0
+                        for p in range(cnt):
+                            j = agg_idx[p]
+                            if vtype[j] != VAR_CONTINUOUS:
+                                continue
+                            a = agg_dense[j]
+                            if a >= -1e-9:
+                                continue
+                            if j not in self.vub_map:
+                                prio = 100.0 + fabs(x_lp[j])
+                            elif isinf(node_lb[j]) or x_lp[j] > node_lb[j] + 1e-5:
+                                prio = 1.0 + x_lp[j]
+                            else:
+                                continue
+                            if prio > best_prio:
+                                best_prio = prio
+                                link_var = j
+                        if link_var < 0:
+                            break
+
+                        a1 = agg_dense[link_var]
+                        chosen_r2 = -1
+                        chosen_s2 = 0.0
+                        chosen_b2 = 0.0
+                        chosen_mult = 0.0
+                        for t in range(csc_ptr[link_var], csc_ptr[link_var + 1]):
+                            r2 = csc_rows[t]
+                            if r2 >= m or is_vub_row[r2] or row_stamp[r2] == cur_stamp or tight_flags[r2] == 0:
+                                continue
+                            s2 = row_ptr[r2]
+                            e2 = row_ptr[r2 + 1]
+                            raw_a2 = 0.0
+                            for q in range(s2, e2):
+                                if col_idx[q] == link_var:
+                                    raw_a2 = col_val[q]
+                                    break
+                            if fabs(raw_a2) <= 1e-9:
+                                continue
+                            if a1 * raw_a2 < 0.0:
+                                if (tight_flags[r2] & 1) == 0:
+                                    continue
+                                s2_val = 1.0
+                                b2_val = rrhs[r2]
+                            else:
+                                if (tight_flags[r2] & 2) == 0:
+                                    continue
+                                s2_val = -1.0
+                                b2_val = -rlhs[r2]
+                            mult = -a1 / (s2_val * raw_a2)
+                            if 1e-3 <= mult <= 1e3:
+                                chosen_r2 = r2
+                                chosen_s2 = s2_val
+                                chosen_b2 = b2_val
+                                chosen_mult = mult
+                                break
+                        if chosen_r2 < 0:
+                            break
+
+                        row_stamp[chosen_r2] = cur_stamp
+                        s2 = row_ptr[chosen_r2]
+                        e2 = row_ptr[chosen_r2 + 1]
+                        for q in range(s2, e2):
+                            col = col_idx[q]
+                            add_v = chosen_mult * chosen_s2 * col_val[q]
+                            if not agg_in[col]:
+                                agg_in[col] = 1
+                                agg_idx[cnt] = col
+                                cnt += 1
+                                agg_dense[col] = add_v
+                            else:
+                                agg_dense[col] += add_v
+                        agg_rhs += chosen_mult * chosen_b2
+
+                        clean = 0
+                        for p in range(cnt):
+                            if fabs(agg_dense[agg_idx[p]]) > 1e-11:
+                                clean += 1
+                        if clean < 2 or clean > 64:
+                            break
+
+                        q = 0
+                        for p in range(cnt):
+                            col = agg_idx[p]
+                            val = agg_dense[col]
+                            if fabs(val) > 1e-11:
+                                a_cols[q] = col
+                                a_vals[q] = val
+                                q += 1
+                        total_steps += 1
+                        self._try_vub_mir_on_row(a_cols, a_vals, clean, 1.0, agg_rhs, x_lp, node_lb, node_ub, min_efficacy, out)
+                        self._try_reverse_flow_cover_on_row(a_cols, a_vals, clean, 1.0, agg_rhs, x_lp, node_lb, node_ub, min_efficacy, out)
+                        self._try_flow_cover_on_row(a_cols, a_vals, clean, 1.0, agg_rhs, x_lp, node_lb, node_ub, min_efficacy, out)
+
+                    for p in range(cnt):
+                        col = agg_idx[p]
+                        agg_dense[col] = 0.0
+                        agg_in[col] = 0
+        finally:
+            free(is_vub_row)
+            free(tight_flags)
+            free(agg_dense)
+            free(agg_idx)
+            free(agg_in)
+            free(row_stamp)
 
     cdef void _try_mir_on_row(
         self,
@@ -695,6 +954,301 @@ cdef class CutManager:
                 self._clear_dense(nz_count)
                 if cut is not None:
                     out.append(cut)
+
+    cdef void _try_vub_mir_on_row(
+        self,
+        const int* cols,
+        const double* vals,
+        int length,
+        double row_sign,
+        double rhs,
+        const double* x_lp,
+        const double* node_lb,
+        const double* node_ub,
+        double min_efficacy,
+        list out,
+    ):
+        """Exact Marchand-Wolsey bound-substitution c-MIR using VUBs (x_j = c_j * z_j - s_j, s_j >= 0)."""
+        cdef int k, p, t, j, z, pos, pass_idx, trials, nz_count
+        cdef int int_count = 0, cont_count = 0, vub_sub_count = 0
+        cdef double a, b_prime = rhs, c_eff, s_lb, s_ub, s_vub, az, max_neg_scale = 0.0
+        cdef double sc, frac, scale, b_hat, floor_b, f0, one_minus_f0, a_sh, a_hat, fl, fj, alpha, alpha_s, cz, cx, cut_rhs
+        cdef bint any_vub = False, use_vub, fin_lb, fin_ub, comp, has_frac_int = False, is_frac, dup
+        cdef const signed char[::1] vtype = self.model.var_type
+
+        cdef int int_cols[200]
+        cdef double int_vals[200]
+        cdef unsigned char int_comp[200]
+        cdef double int_shifted_a[200]
+
+        cdef int cont_cols[200]
+        cdef double cont_vals[200]
+        cdef unsigned char cont_comp[200]
+
+        cdef int vub_cont_col[200]
+        cdef int vub_bin_col[200]
+        cdef double vub_coeff[200]
+        cdef double vub_slack_a[200]
+        cdef double tried_scales[8]
+
+        if length <= 0 or length > 200:
+            return
+
+        for k in range(length):
+            j = cols[k]
+            if vtype[j] == VAR_CONTINUOUS and j in self.vub_map:
+                any_vub = True
+                break
+        if not any_vub:
+            return
+
+        for k in range(length):
+            j = cols[k]
+            a = row_sign * vals[k]
+            if fabs(a) <= 1e-13:
+                continue
+            if vtype[j] != VAR_CONTINUOUS:
+                pos = -1
+                for p in range(int_count):
+                    if int_cols[p] == j:
+                        pos = p
+                        break
+                if pos >= 0:
+                    int_vals[pos] += a
+                else:
+                    int_cols[int_count] = j
+                    int_vals[int_count] = a
+                    int_count += 1
+                continue
+
+            vub = self.vub_map.get(j)
+            use_vub = False
+            c_eff = 0.0
+            if (
+                vub is not None
+                and fabs(<double>vub.constant) <= 1e-9
+                and <double>vub.coeff > 1e-12
+                and node_lb[j] >= -1e-9
+                and node_lb[<int>vub.bin_var] >= -1e-9
+                and node_ub[<int>vub.bin_var] <= 1.0 + 1e-9
+            ):
+                c_eff = <double>vub.coeff
+                if (not isinf(node_ub[j])) and node_ub[j] < c_eff:
+                    c_eff = node_ub[j]
+                if c_eff > 1e-12:
+                    s_lb = x_lp[j] - node_lb[j]
+                    s_ub = INFINITY if isinf(node_ub[j]) else (node_ub[j] - x_lp[j])
+                    s_vub = c_eff * x_lp[<int>vub.bin_var] - x_lp[j]
+                    if s_vub < 0.0:
+                        s_vub = 0.0
+                    if a < 0.0:
+                        if s_vub <= s_lb + 1e-6 and s_vub <= s_ub + 1e-6:
+                            use_vub = True
+                    else:
+                        if s_vub < s_lb - 1e-6 and s_vub < s_ub - 1e-6:
+                            use_vub = True
+
+            if use_vub:
+                z = <int>vub.bin_var
+                az = a * c_eff
+                pos = -1
+                for p in range(int_count):
+                    if int_cols[p] == z:
+                        pos = p
+                        break
+                if pos >= 0:
+                    int_vals[pos] += az
+                else:
+                    int_cols[int_count] = z
+                    int_vals[int_count] = az
+                    int_count += 1
+                vub_cont_col[vub_sub_count] = j
+                vub_bin_col[vub_sub_count] = z
+                vub_coeff[vub_sub_count] = c_eff
+                vub_slack_a[vub_sub_count] = -a
+                vub_sub_count += 1
+            else:
+                fin_lb = not isinf(node_lb[j])
+                fin_ub = not isinf(node_ub[j])
+                if (not fin_lb) and (not fin_ub):
+                    return
+                if fin_lb and fin_ub:
+                    comp = (node_ub[j] - x_lp[j]) < (x_lp[j] - node_lb[j])
+                else:
+                    comp = not fin_lb
+                if comp:
+                    b_prime -= a * node_ub[j]
+                else:
+                    b_prime -= a * node_lb[j]
+                cont_cols[cont_count] = j
+                cont_vals[cont_count] = -a if comp else a
+                cont_comp[cont_count] = 1 if comp else 0
+                cont_count += 1
+
+        if vub_sub_count == 0 or int_count == 0:
+            return
+
+        for p in range(int_count):
+            j = int_cols[p]
+            a = int_vals[p]
+            if fabs(a) <= 1e-13:
+                int_shifted_a[p] = 0.0
+                int_comp[p] = 0
+                continue
+            fin_lb = not isinf(node_lb[j])
+            fin_ub = not isinf(node_ub[j])
+            if (not fin_lb) and (not fin_ub):
+                return
+            if fin_lb and fin_ub:
+                comp = (node_ub[j] - x_lp[j]) < (x_lp[j] - node_lb[j])
+            else:
+                comp = not fin_lb
+            int_comp[p] = 1 if comp else 0
+            if comp:
+                b_prime -= a * node_ub[j]
+                int_shifted_a[p] = -a
+            else:
+                b_prime -= a * node_lb[j]
+                int_shifted_a[p] = a
+            if int_shifted_a[p] < -1e-12 and -int_shifted_a[p] > max_neg_scale:
+                max_neg_scale = -int_shifted_a[p]
+            frac = x_lp[j] - floor(x_lp[j])
+            if 1e-5 < frac < 1.0 - 1e-5:
+                has_frac_int = True
+
+        if not has_frac_int:
+            return
+
+        trials = 0
+        if b_prime < -1e-7 and max_neg_scale > 1e-8:
+            tried_scales[trials] = max_neg_scale
+            trials += 1
+
+        for pass_idx in range(2):
+            if trials >= 8:
+                break
+            for p in range(int_count):
+                if trials >= 8:
+                    break
+                sc = fabs(int_shifted_a[p])
+                if sc < 1e-8:
+                    continue
+                j = int_cols[p]
+                frac = x_lp[j] - floor(x_lp[j])
+                is_frac = (1e-5 < frac < 1.0 - 1e-5)
+                if (pass_idx == 0) != is_frac:
+                    continue
+                dup = False
+                for t in range(trials):
+                    if fabs(tried_scales[t] - sc) <= 1e-9 * sc:
+                        dup = True
+                        break
+                if not dup:
+                    tried_scales[trials] = sc
+                    trials += 1
+
+        for t in range(trials):
+            scale = tried_scales[t]
+            b_hat = b_prime / scale
+            floor_b = floor(b_hat)
+            f0 = b_hat - floor_b
+            if f0 < 1e-6 or f0 > 1.0 - 1e-6:
+                continue
+            one_minus_f0 = 1.0 - f0
+
+            nz_count = 0
+            cut_rhs = floor_b
+
+            # 1) Integer/binary terms
+            for p in range(int_count):
+                a_sh = int_shifted_a[p]
+                if fabs(a_sh) <= 1e-13:
+                    continue
+                a_hat = a_sh / scale
+                fl = floor(a_hat)
+                fj = a_hat - fl
+                alpha = fl + ((fj - f0) / one_minus_f0 if fj > f0 else 0.0)
+                if fabs(alpha) <= 1e-13:
+                    continue
+                j = int_cols[p]
+                if int_comp[p]:
+                    if not self.in_nz[j]:
+                        self.in_nz[j] = 1
+                        self.nz_idx[nz_count] = j
+                        nz_count += 1
+                        self.dense_cut[j] = -alpha
+                    else:
+                        self.dense_cut[j] -= alpha
+                    cut_rhs -= alpha * node_ub[j]
+                else:
+                    if not self.in_nz[j]:
+                        self.in_nz[j] = 1
+                        self.nz_idx[nz_count] = j
+                        nz_count += 1
+                        self.dense_cut[j] = alpha
+                    else:
+                        self.dense_cut[j] += alpha
+                    cut_rhs += alpha * node_lb[j]
+
+            # 2) Non-VUB continuous terms
+            for p in range(cont_count):
+                a_hat = cont_vals[p] / scale
+                if a_hat >= 0.0:
+                    continue
+                alpha = a_hat / one_minus_f0
+                if fabs(alpha) <= 1e-13:
+                    continue
+                j = cont_cols[p]
+                if cont_comp[p]:
+                    if not self.in_nz[j]:
+                        self.in_nz[j] = 1
+                        self.nz_idx[nz_count] = j
+                        nz_count += 1
+                        self.dense_cut[j] = -alpha
+                    else:
+                        self.dense_cut[j] -= alpha
+                    cut_rhs -= alpha * node_ub[j]
+                else:
+                    if not self.in_nz[j]:
+                        self.in_nz[j] = 1
+                        self.nz_idx[nz_count] = j
+                        nz_count += 1
+                        self.dense_cut[j] = alpha
+                    else:
+                        self.dense_cut[j] += alpha
+                    cut_rhs += alpha * node_lb[j]
+
+            # 3) VUB slack terms s_j = c_j * z_j - x_j >= 0
+            for p in range(vub_sub_count):
+                a_hat = vub_slack_a[p] / scale
+                if a_hat >= 0.0:
+                    continue
+                alpha_s = a_hat / one_minus_f0
+                if fabs(alpha_s) <= 1e-13:
+                    continue
+                z = vub_bin_col[p]
+                cz = alpha_s * vub_coeff[p]
+                if not self.in_nz[z]:
+                    self.in_nz[z] = 1
+                    self.nz_idx[nz_count] = z
+                    nz_count += 1
+                    self.dense_cut[z] = cz
+                else:
+                    self.dense_cut[z] += cz
+                j = vub_cont_col[p]
+                cx = -alpha_s
+                if not self.in_nz[j]:
+                    self.in_nz[j] = 1
+                    self.nz_idx[nz_count] = j
+                    nz_count += 1
+                    self.dense_cut[j] = cx
+                else:
+                    self.dense_cut[j] += cx
+
+            cut = self._build_validated_cut(nz_count, cut_rhs, CutType.MIR, x_lp, min_efficacy)
+            self._clear_dense(nz_count)
+            if cut is not None:
+                out.append(cut)
 
     cdef void _generate_cover_cuts(
         self,
@@ -957,14 +1511,16 @@ cdef class CutManager:
             cols_arr = self.model.row_col_idx[i]
             vals_arr = self.model.row_val[i]
             rlen = <int>cols_arr.shape[0]
-            if rlen < 3 or rlen > 150:
+            if rlen < 2 or rlen > 150:
                 continue
             rcols = cols_arr
             rvals = vals_arr
             if not isinf(rrhs[i]):
                 self._try_flow_cover_on_row(&rcols[0], &rvals[0], rlen, 1.0, rrhs[i], x_lp, node_lb, node_ub, min_efficacy, out)
+                self._try_reverse_flow_cover_on_row(&rcols[0], &rvals[0], rlen, 1.0, rrhs[i], x_lp, node_lb, node_ub, min_efficacy, out)
             if not isinf(rlhs[i]):
                 self._try_flow_cover_on_row(&rcols[0], &rvals[0], rlen, -1.0, -rlhs[i], x_lp, node_lb, node_ub, min_efficacy, out)
+                self._try_reverse_flow_cover_on_row(&rcols[0], &rvals[0], rlen, -1.0, -rlhs[i], x_lp, node_lb, node_ub, min_efficacy, out)
 
     cdef void _try_flow_cover_on_row(
         self,
@@ -979,9 +1535,9 @@ cdef class CutManager:
         double min_efficacy,
         list out,
     ):
-        """Generalized minimal Flow Cover (C+ / N-): keeps nonnegative outflow terms (a < 0) on LHS even if ub = +inf."""
-        cdef int k, j, z, nz_count, idx_pos
-        cdef double a, adj_rhs = rhs, m_sum = 0.0, mj, lam, coeff_z, cut_rhs
+        """Generalized minimal Flow Cover (C+ / N-) + single-arc Big-M flow covers."""
+        cdef int k, j, z, nz_count, idx_pos, single_emitted = 0, nk, nj
+        cdef double a, adj_rhs = rhs, m_sum = 0.0, mj, lam, coeff_z, cut_rhs, u_eff, neg_lp_sum = 0.0, lhs_check, na
 
         flow_idx = []
         neg_terms = []
@@ -992,57 +1548,116 @@ cdef class CutManager:
             if (
                 a > 1e-9
                 and vub is not None
+                and fabs(<double>vub.constant) <= 1e-9
                 and node_lb[j] >= -1e-9
-                and node_lb[vub.bin_var] >= -1e-9
-                and node_ub[vub.bin_var] <= 1.0 + 1e-9
+                and node_lb[<int>vub.bin_var] >= -1e-9
+                and node_ub[<int>vub.bin_var] <= 1.0 + 1e-9
             ):
                 flow_idx.append(k)
-            elif a < -1e-9:
+            elif a > 0.0:
+                if isinf(node_lb[j]):
+                    return
+                adj_rhs -= a * node_lb[j]
+            elif a < 0.0:
                 if node_lb[j] >= -1e-9:
-                    # Outflow term a * x_j <= 0: keep directly on LHS (valid even when node_ub[j] == +inf)
                     neg_terms.append(k)
                 elif not isinf(node_ub[j]):
                     adj_rhs -= a * node_ub[j]
-                elif vub is not None and node_ub[vub.bin_var] <= 1.0 + 1e-9:
-                    adj_rhs -= a * vub.coeff
+                elif vub is not None and node_ub[<int>vub.bin_var] <= 1.0 + 1e-9:
+                    adj_rhs -= a * (<double>vub.coeff)
                 else:
                     return
-            else:
-                if a > 0.0:
-                    if isinf(node_lb[j]):
-                        return
-                    adj_rhs -= a * node_lb[j]
 
-        if len(flow_idx) < 2 or adj_rhs <= 1e-9:
+        if not flow_idx or adj_rhs <= 1e-9:
             return
 
-        flow_idx.sort(key=lambda idx: x_lp[self.vub_map[cols[idx]].bin_var], reverse=True)
+        # Single-arc Big-M flow covers: a_j * x_j - adj_rhs * z_j + sum_{N-} a_k x_k <= 0
+        for nk in neg_terms:
+            neg_lp_sum += (row_sign * vals[nk]) * x_lp[cols[nk]]
+
+        for k in flow_idx:
+            if single_emitted >= 4:
+                break
+            j = cols[k]
+            a = row_sign * vals[k]
+            vub = self.vub_map[j]
+            u_eff = <double>vub.coeff
+            if (not isinf(node_ub[j])) and node_ub[j] < u_eff:
+                u_eff = node_ub[j]
+            mj = a * u_eff
+            if mj > adj_rhs + 1e-6:
+                z = <int>vub.bin_var
+                lhs_check = a * x_lp[j] - adj_rhs * x_lp[z] + neg_lp_sum
+                if lhs_check > 1e-4 * (1.0 + adj_rhs):
+                    nz_count = 0
+                    self.in_nz[j] = 1
+                    self.nz_idx[nz_count] = j
+                    nz_count += 1
+                    self.dense_cut[j] = a
+                    if not self.in_nz[z]:
+                        self.in_nz[z] = 1
+                        self.nz_idx[nz_count] = z
+                        nz_count += 1
+                        self.dense_cut[z] = -adj_rhs
+                    else:
+                        self.dense_cut[z] -= adj_rhs
+                    for nk in neg_terms:
+                        nj = cols[nk]
+                        na = row_sign * vals[nk]
+                        if not self.in_nz[nj]:
+                            self.in_nz[nj] = 1
+                            self.nz_idx[nz_count] = nj
+                            nz_count += 1
+                            self.dense_cut[nj] = na
+                        else:
+                            self.dense_cut[nj] += na
+                    s_cut = self._build_validated_cut(nz_count, 0.0, CutType.FLOW_COVER, x_lp, min_efficacy)
+                    self._clear_dense(nz_count)
+                    if s_cut is not None:
+                        out.append(s_cut)
+                        single_emitted += 1
+
+        if len(flow_idx) < 2:
+            return
+
+        flow_idx.sort(key=lambda idx: x_lp[<int>self.vub_map[cols[idx]].bin_var], reverse=True)
 
         cover = []
         for k in flow_idx:
             j = cols[k]
             a = row_sign * vals[k]
-            mj = a * self.vub_map[j].coeff
+            vub = self.vub_map[j]
+            u_eff = <double>vub.coeff
+            if (not isinf(node_ub[j])) and node_ub[j] < u_eff:
+                u_eff = node_ub[j]
+            mj = a * u_eff
             cover.append(k)
             m_sum += mj
             if m_sum > adj_rhs + 1e-6:
                 break
 
-        if m_sum <= adj_rhs + 1e-6:
+        lam = m_sum - adj_rhs
+        if lam <= 1e-6:
             return
 
         # Minimalize cover so m_j >= lam holds for every j in C+ (soundness guarantee)
         for idx_pos in range(len(cover) - 1, -1, -1):
+            if len(cover) <= 1:
+                break
             k = cover[idx_pos]
             j = cols[k]
             a = row_sign * vals[k]
-            mj = a * self.vub_map[j].coeff
+            vub = self.vub_map[j]
+            u_eff = <double>vub.coeff
+            if (not isinf(node_ub[j])) and node_ub[j] < u_eff:
+                u_eff = node_ub[j]
+            mj = a * u_eff
             if m_sum - mj > adj_rhs + 1e-6:
                 cover.pop(idx_pos)
                 m_sum -= mj
 
         lam = m_sum - adj_rhs
-        if lam <= 1e-6 or len(cover) < 2:
+        if lam <= 1e-6:
             return
 
         nz_count = 0
@@ -1051,7 +1666,10 @@ cdef class CutManager:
             j = cols[k]
             a = row_sign * vals[k]
             vub = self.vub_map[j]
-            mj = a * vub.coeff
+            u_eff = <double>vub.coeff
+            if (not isinf(node_ub[j])) and node_ub[j] < u_eff:
+                u_eff = node_ub[j]
+            mj = a * u_eff
             coeff_z = (mj - lam) if mj > lam else 0.0
             if not self.in_nz[j]:
                 self.in_nz[j] = 1
@@ -1061,7 +1679,7 @@ cdef class CutManager:
             else:
                 self.dense_cut[j] += a
             if coeff_z > 1e-12:
-                z = vub.bin_var
+                z = <int>vub.bin_var
                 if not self.in_nz[z]:
                     self.in_nz[z] = 1
                     self.nz_idx[nz_count] = z
@@ -1087,6 +1705,412 @@ cdef class CutManager:
         if cut is not None:
             out.append(cut)
 
+    cdef void _try_reverse_flow_cover_on_row(
+        self,
+        const int* cols,
+        const double* vals,
+        int length,
+        double row_sign,
+        double rhs,
+        const double* x_lp,
+        const double* node_lb,
+        const double* node_ub,
+        double min_efficacy,
+        list out,
+    ):
+        """Demand-side Reverse Flow Cover: Exact Mixed (l, S) Demand-Flow Cover + Pure-Binary Residual Capacity."""
+        if rhs >= -1e-9 or length <= 0 or length > 200:
+            return
+
+        cdef int k, j, z, p, pos, start, t, peeled, bin_count = 0, emitted = 0, nz_count
+        cdef int mix_vub_chosen = 0, mix_nz = 0
+        cdef double a, pos_a, u_eff, cap, mix_demand = -rhs, demand = -rhs, cap_add, mu, c_val, cand_z
+        cdef bint mix_ok = True, use_bin
+        cdef const signed char[::1] vtype = self.model.var_type
+        cdef int bin_vars[200]
+        cdef double bin_cap[200]
+
+        # 1) Exact Mixed (l, S) / Demand-Flow Cover (works even with non-VUB continuous vars with ub == +inf)
+        for k in range(length):
+            j = cols[k]
+            a = row_sign * vals[k]
+            if a > 1e-12:
+                if isinf(node_lb[j]):
+                    mix_ok = False
+                    break
+                mix_demand += a * node_lb[j]
+            elif a < -1e-12:
+                if node_lb[j] < -1e-9:
+                    mix_ok = False
+                    break
+
+        if mix_ok and mix_demand > 1e-6:
+            for k in range(length):
+                j = cols[k]
+                a = row_sign * vals[k]
+                if a >= -1e-12:
+                    continue
+                pos_a = -a
+                vub = self.vub_map.get(j)
+                use_bin = False
+                cap = 0.0
+                z = -1
+                if (
+                    vub is not None
+                    and fabs(<double>vub.constant) <= 1e-9
+                    and <double>vub.coeff > 1e-12
+                    and node_lb[<int>vub.bin_var] >= -1e-9
+                    and node_ub[<int>vub.bin_var] <= 1.0 + 1e-9
+                ):
+                    u_eff = <double>vub.coeff
+                    if (not isinf(node_ub[j])) and node_ub[j] < u_eff:
+                        u_eff = node_ub[j]
+                    if u_eff > 1e-12:
+                        cap = pos_a * u_eff
+                        if mix_demand < cap:
+                            cap = mix_demand
+                        z = <int>vub.bin_var
+                        if cap * x_lp[z] <= pos_a * x_lp[j] - 1e-9:
+                            use_bin = True
+                if use_bin:
+                    mix_vub_chosen += 1
+                    if not self.in_nz[z]:
+                        self.in_nz[z] = 1
+                        self.nz_idx[mix_nz] = z
+                        mix_nz += 1
+                        self.dense_cut[z] = -cap
+                    else:
+                        cand_z = self.dense_cut[z] - cap
+                        self.dense_cut[z] = -mix_demand if cand_z < -mix_demand else cand_z
+                else:
+                    if not self.in_nz[j]:
+                        self.in_nz[j] = 1
+                        self.nz_idx[mix_nz] = j
+                        mix_nz += 1
+                        self.dense_cut[j] = -pos_a
+                    else:
+                        self.dense_cut[j] -= pos_a
+            if mix_vub_chosen > 0 and mix_nz > 0:
+                mix_cut = self._build_validated_cut(mix_nz, -mix_demand, CutType.FLOW_COVER, x_lp, min_efficacy)
+                self._clear_dense(mix_nz)
+                if mix_cut is not None:
+                    out.append(mix_cut)
+            else:
+                self._clear_dense(mix_nz)
+
+        # 2) Pure-binary residual capacity inequalities with peeling of near-1 binaries
+        for k in range(length):
+            j = cols[k]
+            a = row_sign * vals[k]
+            if a > 1e-12:
+                if isinf(node_lb[j]):
+                    return
+                demand += a * node_lb[j]
+            elif a < -1e-12:
+                pos_a = -a
+                vub = self.vub_map.get(j)
+                if (
+                    vub is not None
+                    and fabs(<double>vub.constant) <= 1e-9
+                    and <double>vub.coeff > 1e-12
+                    and node_lb[j] >= -1e-9
+                    and node_lb[<int>vub.bin_var] >= -1e-9
+                    and node_ub[<int>vub.bin_var] <= 1.0 + 1e-9
+                ):
+                    u_eff = <double>vub.coeff
+                    if (not isinf(node_ub[j])) and node_ub[j] < u_eff:
+                        u_eff = node_ub[j]
+                    if u_eff <= 1e-12:
+                        continue
+                    z = <int>vub.bin_var
+                    cap_add = pos_a * u_eff
+                    pos = -1
+                    for p in range(bin_count):
+                        if bin_vars[p] == z:
+                            pos = p
+                            break
+                    if pos >= 0:
+                        bin_cap[pos] += cap_add
+                    else:
+                        bin_vars[bin_count] = z
+                        bin_cap[bin_count] = cap_add
+                        bin_count += 1
+                elif vtype[j] == VAR_BINARY and node_lb[j] >= -1e-9 and node_ub[j] <= 1.0 + 1e-9:
+                    pos = -1
+                    for p in range(bin_count):
+                        if bin_vars[p] == j:
+                            pos = p
+                            break
+                    if pos >= 0:
+                        bin_cap[pos] += pos_a
+                    else:
+                        bin_vars[bin_count] = j
+                        bin_cap[bin_count] = pos_a
+                        bin_count += 1
+                elif not isinf(node_ub[j]):
+                    demand -= pos_a * node_ub[j]
+                else:
+                    return
+
+        if bin_count == 0 or demand <= 1e-6:
+            return
+
+        order = sorted(range(bin_count), key=lambda idx: x_lp[bin_vars[idx]], reverse=True)
+        mu = demand
+        for start in range(bin_count):
+            if emitted >= 2:
+                break
+            if start > 0:
+                peeled = order[start - 1]
+                if x_lp[bin_vars[peeled]] < 0.5:
+                    break
+                mu -= bin_cap[peeled]
+                if mu <= 1e-6:
+                    break
+            nz_count = 0
+            for t in range(start, bin_count):
+                p = order[t]
+                z = bin_vars[p]
+                c_val = bin_cap[p] if bin_cap[p] < mu else mu
+                if c_val > 1e-12:
+                    self.in_nz[z] = 1
+                    self.nz_idx[nz_count] = z
+                    nz_count += 1
+                    self.dense_cut[z] = -c_val
+            cut = self._build_validated_cut(nz_count, -mu, CutType.FLOW_COVER, x_lp, min_efficacy)
+            self._clear_dense(nz_count)
+            if cut is not None:
+                out.append(cut)
+                emitted += 1
+
+    cdef list _detect_lot_sizing_chains(self):
+        """Detect multi-period lot-sizing / inventory balance chains linked via unique stock variables."""
+        cdef int m = self.num_rows
+        cdef int n = self.num_vars
+        if m < 2 or n <= 0:
+            return []
+
+        cdef const signed char[::1] vtype = self.model.var_type
+        cdef const double[::1] lb = self.model.lb
+        cdef const double[::1] rlhs = self.model.row_lhs
+        cdef const double[::1] rrhs = self.model.row_rhs
+        cdef const int[::1] rcols
+        cdef const double[::1] rvals
+
+        cdef list candidates = [None] * m
+        cdef list producer_row = [-1] * n
+        cdef int i, k, rlen, side, j, s_next, pr, cur, s_var
+        cdef double sgn, d, a
+        cdef bint ok
+
+        for i in range(m):
+            cols_arr = self.model.row_col_idx[i]
+            vals_arr = self.model.row_val[i]
+            rlen = <int>cols_arr.shape[0]
+            if rlen < 2 or rlen > 12:
+                continue
+            rcols = cols_arr
+            rvals = vals_arr
+            parsed = None
+            for side in range(2):
+                if parsed is not None:
+                    break
+                if side == 0:
+                    if isinf(rlhs[i]):
+                        continue
+                    sgn = 1.0
+                    d = rlhs[i]
+                else:
+                    if isinf(rrhs[i]):
+                        continue
+                    sgn = -1.0
+                    d = -rrhs[i]
+                if d < -1e-9:
+                    continue
+                s_next = -1
+                v_cols = []
+                v_coeffs = []
+                p_cols = []
+                p_coeffs = []
+                ok = True
+                for k in range(rlen):
+                    j = rcols[k]
+                    a = sgn * rvals[k]
+                    if fabs(a) <= 1e-13:
+                        continue
+                    if vtype[j] != VAR_CONTINUOUS or lb[j] < -1e-9:
+                        ok = False
+                        break
+                    vub = self.vub_map.get(j)
+                    if a > 1e-12:
+                        if vub is not None and fabs(<double>vub.constant) <= 1e-9 and <double>vub.coeff > 1e-12:
+                            v_cols.append(j)
+                            v_coeffs.append(a)
+                        else:
+                            p_cols.append(j)
+                            p_coeffs.append(a)
+                    elif a < -1e-12:
+                        if vub is None and fabs(a + 1.0) <= 1e-9 and s_next < 0:
+                            s_next = j
+                        else:
+                            ok = False
+                            break
+                if ok and v_cols and (s_next >= 0 or p_cols):
+                    parsed = _LotSizingRow(i, s_next, v_cols, v_coeffs, p_cols, p_coeffs, d if d > 0.0 else 0.0)
+            if parsed is not None:
+                candidates[i] = parsed
+                if parsed.s_next >= 0:
+                    s_var = parsed.s_next
+                    producer_row[s_var] = i if producer_row[s_var] == -1 else -2
+
+        cdef list next_row = [-1] * m
+        cdef list prev_row = [-1] * m
+        cdef list link_in_stock = [-1] * m
+
+        for i in range(m):
+            row = candidates[i]
+            if row is None:
+                continue
+            for k in range(len(row.pos_cols)):
+                if fabs(<double>row.pos_coeffs[k] - 1.0) <= 1e-9:
+                    s_var = <int>row.pos_cols[k]
+                    pr = <int>producer_row[s_var]
+                    if pr >= 0 and pr != i and next_row[pr] == -1:
+                        next_row[pr] = i
+                        prev_row[i] = pr
+                        link_in_stock[i] = s_var
+                        break
+
+        cdef list chains = []
+        cdef list visited = [False] * m
+        for i in range(m):
+            if candidates[i] is None or visited[i] or prev_row[i] != -1:
+                continue
+            ch_rows = []
+            ch_links = []
+            cur = i
+            while cur >= 0 and (not visited[cur]) and len(ch_rows) < 48:
+                visited[cur] = True
+                ch_rows.append(candidates[cur])
+                ch_links.append(link_in_stock[cur])
+                cur = <int>next_row[cur]
+            if len(ch_rows) >= 2:
+                chains.append(_LotSizingChain(ch_rows, ch_links))
+        return chains
+
+    cdef void _generate_lot_sizing_cuts(
+        self,
+        const double* x_lp,
+        const double* node_lb,
+        const double* node_ub,
+        double min_efficacy,
+        list out,
+    ):
+        """Exact polynomial-time separation of Barany-Van Roy-Wolsey (l, S) lot-sizing cuts."""
+        cdef int L, b, a, k, p, nz_count, used_bin, cancelled_stock, col, xj, z
+        cdef double acc, d_ab, lhs_lp, coeff, d_kb, cx, u_eff, cap
+        cdef bint valid_interval, use_bin
+        cdef double suf[48]
+
+        for chain in self.lot_sizing_chains:
+            rows = chain.rows
+            link_stock = chain.link_stock
+            L = <int>len(rows)
+            if L > 48:
+                L = 48
+            for b in range(L):
+                acc = 0.0
+                for k in range(b, -1, -1):
+                    acc += <double>rows[k].demand
+                    suf[k] = acc
+                for a in range(b + 1):
+                    d_ab = suf[a]
+                    if d_ab <= 1e-6:
+                        continue
+                    nz_count = 0
+                    lhs_lp = 0.0
+                    used_bin = 0
+                    valid_interval = True
+
+                    for k in range(a, b + 1):
+                        if not valid_interval:
+                            break
+                        rk = rows[k]
+                        cancelled_stock = (<int>link_stock[k]) if k > a else -1
+
+                        for p in range(len(rk.pos_cols)):
+                            col = <int>rk.pos_cols[p]
+                            if col == cancelled_stock:
+                                continue
+                            if node_lb[col] < -1e-9:
+                                valid_interval = False
+                                break
+                            coeff = <double>rk.pos_coeffs[p]
+                            lhs_lp += coeff * x_lp[col]
+                            if not self.in_nz[col]:
+                                self.in_nz[col] = 1
+                                self.nz_idx[nz_count] = col
+                                nz_count += 1
+                                self.dense_cut[col] = -coeff
+                            else:
+                                self.dense_cut[col] -= coeff
+                        if not valid_interval:
+                            break
+
+                        d_kb = suf[k]
+                        for p in range(len(rk.vub_cols)):
+                            xj = <int>rk.vub_cols[p]
+                            if node_lb[xj] < -1e-9:
+                                valid_interval = False
+                                break
+                            cx = <double>rk.vub_coeffs[p]
+                            vub = self.vub_map.get(xj)
+                            use_bin = False
+                            cap = 0.0
+                            z = -1
+                            if (
+                                vub is not None
+                                and node_lb[<int>vub.bin_var] >= -1e-9
+                                and node_ub[<int>vub.bin_var] <= 1.0 + 1e-9
+                            ):
+                                u_eff = <double>vub.coeff
+                                if (not isinf(node_ub[xj])) and node_ub[xj] < u_eff:
+                                    u_eff = node_ub[xj]
+                                if u_eff > 1e-12:
+                                    cap = cx * u_eff
+                                    if d_kb < cap:
+                                        cap = d_kb
+                                    z = <int>vub.bin_var
+                                    if cap * x_lp[z] < cx * x_lp[xj] - 1e-9:
+                                        use_bin = True
+                            if use_bin:
+                                used_bin += 1
+                                lhs_lp += cap * x_lp[z]
+                                if not self.in_nz[z]:
+                                    self.in_nz[z] = 1
+                                    self.nz_idx[nz_count] = z
+                                    nz_count += 1
+                                    self.dense_cut[z] = -cap
+                                else:
+                                    self.dense_cut[z] -= cap
+                            else:
+                                lhs_lp += cx * x_lp[xj]
+                                if not self.in_nz[xj]:
+                                    self.in_nz[xj] = 1
+                                    self.nz_idx[nz_count] = xj
+                                    nz_count += 1
+                                    self.dense_cut[xj] = -cx
+                                else:
+                                    self.dense_cut[xj] -= cx
+
+                    if valid_interval and used_bin > 0 and d_ab - lhs_lp > 1e-4 and nz_count > 0:
+                        cut = self._build_validated_cut(nz_count, -d_ab, CutType.FLOW_COVER, x_lp, min_efficacy)
+                        self._clear_dense(nz_count)
+                        if cut is not None:
+                            out.append(cut)
+                    else:
+                        self._clear_dense(nz_count)
+
     cdef double _score_cut(self, cut, double obj_norm):
         cdef const int[::1] cols = cut.cols
         cdef const double[::1] vals = cut.vals
@@ -1111,13 +2135,13 @@ cdef class CutManager:
         return (<double>cut.efficacy) + 0.1 * obj_par + 0.05 * int_support
 
     cdef list _select_and_filter(self, list candidates, int max_cuts, double min_efficacy):
-        cdef int max_allowed_density, max_gmi_nnz, k, clen
+        cdef int max_allowed_density, max_gmi_nnz, max_gmi_hard_nnz, clen, dense_gmi_accepted = 0, scaled_v
         cdef double obj_norm, cos_val, max_par = self.config.max_cut_parallelism
         cdef const int[::1] ca
         cdef const double[::1] va
         cdef const int[::1] cb
         cdef const double[::1] vb
-        cdef bint too_parallel
+        cdef bint too_parallel, has_non_gmi = False
 
         if not candidates:
             return []
@@ -1132,13 +2156,31 @@ cdef class CutManager:
         elif max_gmi_nnz > 80:
             max_gmi_nnz = 80
 
+        for c in candidates:
+            if c.cut_type != CutType.GMI and c.efficacy >= min_efficacy:
+                has_non_gmi = True
+                break
+
+        if self.num_rows <= 150:
+            if has_non_gmi:
+                scaled_v = <int>(0.65 * self.num_vars)
+                if scaled_v > 500:
+                    scaled_v = 500
+                max_gmi_hard_nnz = scaled_v if scaled_v > 120 else 120
+            else:
+                max_gmi_hard_nnz = self.num_vars
+        else:
+            max_gmi_hard_nnz = 120
+
         filtered = []
         for c in candidates:
             if c.efficacy < min_efficacy:
                 continue
             clen = <int>len(c.cols)
             if c.cut_type == CutType.GMI:
-                if clen > 120 or (clen > max_gmi_nnz and c.efficacy < 0.25):
+                if clen > max_gmi_hard_nnz:
+                    continue
+                if clen > max_gmi_nnz and c.efficacy < 0.25 and (has_non_gmi or self.num_rows > 150):
                     continue
             elif clen > max_allowed_density and c.efficacy < 0.05:
                 continue
@@ -1153,6 +2195,9 @@ cdef class CutManager:
         for c in filtered:
             if len(accepted) >= max_cuts:
                 break
+            clen = <int>len(c.cols)
+            if c.cut_type == CutType.GMI and clen > 120 and dense_gmi_accepted >= 8:
+                continue
             ca = c.cols
             va = c.vals
             too_parallel = False
@@ -1165,5 +2210,7 @@ cdef class CutManager:
                     break
             if not too_parallel:
                 accepted.append(c)
+                if c.cut_type == CutType.GMI and clen > 120:
+                    dense_gmi_accepted += 1
 
         return accepted

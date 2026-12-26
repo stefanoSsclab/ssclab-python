@@ -24,9 +24,9 @@ from ssclab._core._milp_kernels import (
 )
 from ssclab._core._native_bc import NativeBCTree
 from ssclab._core.branching import BranchAction, BranchDecision, _check_sos_branch, select_branch
-from ssclab._core.cut_manager import Cut, CutManager
+from ssclab._core.cut_manager import Cut, CutManager, CutType
 from ssclab._core.dual_simplex import DualSimplexSolver, LpResult, LpStatus
-from ssclab._core.heuristics import try_diving, try_feasibility_pump, try_rins, try_rounding
+from ssclab._core.heuristics import try_diving, try_feasibility_pump, try_partition_rounding, try_rins, try_rounding
 from ssclab._core.lp_solver import LpSolver
 from ssclab._core.node_queue import NodeQueue, PseudoCostTable, SearchNode
 from ssclab._core.presolver import ConflictGraph, PostsolveMap, VubInfo, presolve
@@ -81,7 +81,11 @@ class BranchAndCutSolver:
         self._incumbent_lock = threading.Lock()
         self._unresolved_lock = threading.Lock()
         self._rins_lock = threading.Lock()
+        self._cutoff_recut_lock = threading.Lock()
+        self._presolved_model_ref: MipModel | None = None
         self._tree_model: MipModel | None = None
+        self._saved_root_lb: np.ndarray | None = None
+        self._saved_root_ub: np.ndarray | None = None
         self._post_map: PostsolveMap | None = None
         self._conflict_graph: ConflictGraph | None = None
         self._vub_map: dict[int, VubInfo] = {}
@@ -89,6 +93,11 @@ class BranchAndCutSolver:
         self._queue: NodeQueue | None = None
         self._native_tree: NativeBCTree | None = None
         self._pure_integer_objective: bool = False
+        self._single_obj_var: int = -1
+        self._single_obj_coeff: float = 0.0
+        self._incumbent_version: int = 0
+        self._cutoff_recut_count: int = 0
+        self._proved_optimal_by_cutoff_recut: bool = False
         self._prop_rows_limit: int = 0
         self._prop_csc: tuple[np.ndarray, np.ndarray] | None = None
         self._cg_csr: tuple[np.ndarray, np.ndarray] | None = None
@@ -167,10 +176,24 @@ class BranchAndCutSolver:
 
         assert pres.presolved_model is not None and pres.postsolve_map is not None
         p_model = pres.presolved_model
+        self._presolved_model_ref = p_model
         self._post_map = pres.postsolve_map
         self._conflict_graph = pres.conflict_graph
         self._vub_map = pres.vub_map or {}
         self._pure_integer_objective = p_model.has_pure_integer_objective()
+        self._single_obj_var = -1
+        self._single_obj_coeff = 0.0
+        nz_obj_cnt = 0
+        last_nz = -1
+        for j in range(p_model.num_vars):
+            if abs(float(p_model.obj[j])) > 1e-12:
+                nz_obj_cnt += 1
+                last_nz = j
+                if nz_obj_cnt > 1:
+                    break
+        if nz_obj_cnt == 1 and last_nz >= 0:
+            self._single_obj_var = last_nz
+            self._single_obj_coeff = float(p_model.obj[last_nz])
 
         if p_model.num_vars == 0:
             orig_sol = self._post_map.unmap_solution(np.empty(0, dtype=np.float64))
@@ -263,24 +286,31 @@ class BranchAndCutSolver:
         root_cuts: list[Cut] = []
         base_soft = min(120, max(40, p_model.num_rows // 2))
         soft_root_cut_cap = max(20, int(round(base_soft * float(self.config.root_cut_soft_cap_scale))))
-        hard_root_cut_cap = min(int(self.config.max_hard_root_cuts), max(soft_root_cut_cap, p_model.num_rows))
+        hard_root_cut_cap = min(int(self.config.max_hard_root_cuts), max(soft_root_cut_cap, (p_model.num_rows * 3) // 2))
         if self.config.enable_cuts and p_root.basis is not None and p_model.num_rows > 0 and p_model.has_integer_or_binary_vars():
             root_cut_mgr = CutManager(p_model, self.config, self._conflict_graph, self._vub_map, self.stats)
             prev_obj = p_root.obj_val
             stall_count = 0
             last_round_strong = False
 
-            for _round in range(self.config.max_cut_rounds_root):
+            max_root_rounds = (
+                max(int(self.config.max_cut_rounds_root), 30)
+                if self.config.enable_dynamic_adaptation
+                else int(self.config.max_cut_rounds_root)
+            )
+            for _round in range(max_root_rounds):
+                past_profile_rounds = _round >= self.config.max_cut_rounds_root
                 if (
                     p_root.obj_val >= self._global_cutoff - 1e-9
                     or self.stats.lp_solves >= self.config.max_simplexes
                     or len(root_cuts) >= hard_root_cut_cap
                     or (len(root_cuts) >= soft_root_cut_cap and not last_round_strong)
+                    or (past_profile_rounds and not last_round_strong)
                 ):
                     break
                 new_cuts = root_cut_mgr.separate(root_solver, p_root.primal_values, root_lb, root_ub, True)
-                if len(root_cuts) >= soft_root_cut_cap and new_cuts:
-                    # Beyond soft cap, only keep sparse cuts (<= 32 nnz) to keep child LP factorizations fast
+                if (len(root_cuts) >= soft_root_cut_cap or past_profile_rounds) and new_cuts:
+                    # Beyond soft cap or profile round cap, only keep sparse cuts (<= 32 nnz) to keep child LP factorizations fast
                     new_cuts = [c for c in new_cuts if len(c.cols) <= 32]
                 if not new_cuts:
                     break
@@ -301,7 +331,26 @@ class BranchAndCutSolver:
                         return SolveOutcome(SolutionType.OPTIMUM, self._relaxed_values, self._incumbent_values, self.stats)
                     return SolveOutcome(SolutionType.VUOTUM, self._relaxed_values, None, self.stats)
                 if next_res.status != LpStatus.OPTIMAL or next_res.primal_values is None:
-                    break
+                    # Roll back failed cuts so root_solver stays synchronized with root_cuts
+                    root_solver.truncate_cuts(p_model.num_rows + len(root_cuts))
+                    if next_res.status == LpStatus.NUMERICAL_ERROR and len(new_cuts) > 1:
+                        clean_sparse = [c for c in new_cuts if len(c.cols) <= 20 and c.cut_type != CutType.GMI]
+                        if clean_sparse and len(clean_sparse) < len(new_cuts):
+                            t_lp = time.perf_counter_ns()
+                            retry_res = root_solver.add_cuts_and_reoptimize(clean_sparse, self.config.max_lp_iterations)
+                            self.stats.lp_time_nanos += time.perf_counter_ns() - t_lp
+                            self.stats.lp_solves += 1
+                            self.stats.simplex_iterations += retry_res.iterations
+                            if retry_res.status == LpStatus.OPTIMAL and retry_res.primal_values is not None:
+                                new_cuts = clean_sparse
+                                next_res = retry_res
+                            else:
+                                root_solver.truncate_cuts(p_model.num_rows + len(root_cuts))
+                                break
+                        else:
+                            break
+                    else:
+                        break
                 p_root = next_res
                 root_cuts.extend(new_cuts)
 
@@ -334,8 +383,25 @@ class BranchAndCutSolver:
         if self.original_model.verify_feasibility(post_cut_orig, self.config):
             self._try_update_incumbent(post_cut_orig, from_heuristic=False)
 
-        # Root diving & feasibility pump
+        # Root partition rounding, diving & feasibility pump
         if self.config.enable_heuristics and p_root.obj_val < self._global_cutoff - 1e-9:
+            part_cand = try_partition_rounding(
+                root_solver,
+                p_model,
+                self.original_model,
+                self._post_map,
+                p_root.primal_values,
+                root_lb,
+                root_ub,
+                p_root.basis,
+                self.config,
+                self.stats,
+            )
+            if part_cand is not None:
+                self._try_update_incumbent(part_cand, from_heuristic=True)
+                if self.config.just_take_feasible and self._incumbent_values is not None:
+                    return SolveOutcome(SolutionType.FEASIBLE, self._relaxed_values, self._incumbent_values, self.stats)
+
             dive_cand = try_diving(
                 root_solver,
                 p_model,
@@ -364,6 +430,101 @@ class BranchAndCutSolver:
                             SolutionType.FEASIBLE, self._relaxed_values, self._incumbent_values, self.stats
                         )
 
+        # Post-incumbent objective-cutoff re-cut + re-dive pass for single-variable objective models
+        if self._incumbent_values is not None and self._single_obj_var >= 0 and p_root.obj_val < self._global_cutoff - 1e-9:
+            post_cut_mgr = (
+                CutManager(p_model, self.config, self._conflict_graph, self._vub_map, self.stats)
+                if (self.config.enable_cuts and p_model.num_rows > 0 and p_model.has_integer_or_binary_vars())
+                else None
+            )
+            for _outer in range(3):
+                if not self._apply_objective_cutoff_to_bounds(p_model, root_lb, root_ub):
+                    break
+                if root_lb[self._single_obj_var] > root_ub[self._single_obj_var] + self.config.primal_tol:
+                    self.stats.best_bound = self.stats.incumbent_obj
+                    return SolveOutcome(SolutionType.OPTIMUM, self._relaxed_values, self._incumbent_values, self.stats)
+                t_lp = time.perf_counter_ns()
+                tight_res = root_solver.warm_start_solve(
+                    p_root.basis, root_lb, root_ub, self.config.max_lp_iterations, False
+                )
+                self.stats.lp_time_nanos += time.perf_counter_ns() - t_lp
+                self.stats.lp_solves += 1
+                self.stats.simplex_iterations += tight_res.iterations
+                if tight_res.status == LpStatus.INFEASIBLE:
+                    self.stats.best_bound = self.stats.incumbent_obj
+                    return SolveOutcome(SolutionType.OPTIMUM, self._relaxed_values, self._incumbent_values, self.stats)
+                if tight_res.status != LpStatus.OPTIMAL or tight_res.primal_values is None:
+                    break
+                p_root = tight_res
+                if p_root.obj_val >= self._global_cutoff - 1e-9:
+                    self.stats.best_bound = self.stats.incumbent_obj
+                    return SolveOutcome(SolutionType.OPTIMUM, self._relaxed_values, self._incumbent_values, self.stats)
+                if post_cut_mgr is not None:
+                    for _cr in range(6):
+                        if len(root_cuts) >= hard_root_cut_cap:
+                            break
+                        new_cuts = post_cut_mgr.separate(root_solver, p_root.primal_values, root_lb, root_ub, True)
+                        if not new_cuts:
+                            break
+                        rem = hard_root_cut_cap - len(root_cuts)
+                        if len(new_cuts) > rem:
+                            new_cuts = new_cuts[:rem]
+                        t_lp = time.perf_counter_ns()
+                        next_res = root_solver.add_cuts_and_reoptimize(new_cuts, self.config.max_lp_iterations)
+                        self.stats.lp_time_nanos += time.perf_counter_ns() - t_lp
+                        self.stats.lp_solves += 1
+                        self.stats.simplex_iterations += next_res.iterations
+                        if next_res.status == LpStatus.INFEASIBLE:
+                            self.stats.best_bound = self.stats.incumbent_obj
+                            return SolveOutcome(
+                                SolutionType.OPTIMUM, self._relaxed_values, self._incumbent_values, self.stats
+                            )
+                        if next_res.status != LpStatus.OPTIMAL or next_res.primal_values is None:
+                            root_solver.truncate_cuts(p_model.num_rows + len(root_cuts))
+                            break
+                        p_root = next_res
+                        root_cuts.extend(new_cuts)
+                        if p_root.obj_val >= self._global_cutoff - 1e-9:
+                            self.stats.best_bound = self.stats.incumbent_obj
+                            return SolveOutcome(
+                                SolutionType.OPTIMUM, self._relaxed_values, self._incumbent_values, self.stats
+                            )
+                if self.config.enable_heuristics:
+                    ver_before = self._incumbent_version
+                    p_cand = try_partition_rounding(
+                        root_solver,
+                        p_model,
+                        self.original_model,
+                        self._post_map,
+                        p_root.primal_values,
+                        root_lb,
+                        root_ub,
+                        p_root.basis,
+                        self.config,
+                        self.stats,
+                    )
+                    if p_cand is not None:
+                        self._try_update_incumbent(p_cand, from_heuristic=True)
+                    d_cand = try_diving(
+                        root_solver,
+                        p_model,
+                        self.original_model,
+                        self._post_map,
+                        p_root.primal_values,
+                        root_lb,
+                        root_ub,
+                        p_root.basis,
+                        self.config,
+                        self.stats,
+                    )
+                    if d_cand is not None:
+                        self._try_update_incumbent(d_cand, from_heuristic=True)
+                    if self._incumbent_version == ver_before:
+                        break
+                else:
+                    break
+            self.stats.root_after_cuts_obj = self.original_model.to_original_objective(p_root.obj_val)
+
         if p_root.obj_val >= self._global_cutoff - 1e-9:
             self.stats.best_bound = self.stats.incumbent_obj
             st = SolutionType.FEASIBLE if self.config.just_take_feasible else SolutionType.OPTIMUM
@@ -372,8 +533,22 @@ class BranchAndCutSolver:
         if self.stats.lp_solves >= self.config.max_simplexes:
             return SolveOutcome(SolutionType.MAX_NUM_SIMPLEX, self._relaxed_values, self._incumbent_values, self.stats)
 
-        # 5. Build tree_model with globally valid root cuts + precompute shared C arrays before spawning workers
-        self._tree_model = _build_tree_model_with_root_cuts(p_model, root_cuts)
+        # 5. Purge inactive root cuts (preserving 100% of post-cut root bound) and build tree_model
+        active_root_cuts = root_cuts
+        if len(root_cuts) > 30 and p_root.primal_values is not None:
+            x_final = p_root.primal_values
+            kept: list[Cut] = []
+            for c in root_cuts:
+                lhs_c = float(np.dot(c.vals, x_final[c.cols])) if len(c.cols) > 0 else 0.0
+                slack_c = c.rhs - lhs_c
+                tol_keep = (0.05 if len(c.cols) <= 12 else 1e-3) * (1.0 + abs(c.rhs))
+                if slack_c <= tol_keep:
+                    kept.append(c)
+            active_root_cuts = kept
+
+        self._tree_model = _build_tree_model_with_root_cuts(p_model, active_root_cuts)
+        self._saved_root_lb = root_lb.copy()
+        self._saved_root_ub = root_ub.copy()
         self._prop_rows_limit = p_model.num_rows
         self._tree_model.get_locks()
         self._tree_model.get_csr_arrays()
@@ -387,7 +562,7 @@ class BranchAndCutSolver:
 
         root_snap = (
             p_root.basis
-            if (not root_cuts or (p_root.basis is not None and p_root.basis.num_rows == self._tree_model.num_rows))
+            if (not active_root_cuts or (p_root.basis is not None and p_root.basis.num_rows == self._tree_model.num_rows))
             else None
         )
 
@@ -408,7 +583,7 @@ class BranchAndCutSolver:
                 self._tree_model.ub[:] = root_ub
 
         tree_root_solver = DualSimplexSolver(self._tree_model, self.config)
-        if probe_changes > 0:
+        if probe_changes > 0 or len(active_root_cuts) < len(root_cuts):
             t_lp = time.perf_counter_ns()
             re_root = tree_root_solver.warm_start_solve(
                 root_snap, root_lb, root_ub, self.config.max_lp_iterations, False
@@ -470,12 +645,20 @@ class BranchAndCutSolver:
                 return SolveOutcome(SolutionType.OPTIMUM, self._relaxed_values, self._incumbent_values, self.stats)
             return SolveOutcome(SolutionType.VUOTUM, self._relaxed_values, None, self.stats)
 
-        native_tree = NativeBCTree(self._tree_model, self.original_model, self._post_map, self.config)
+        native_tree = NativeBCTree(
+            self._tree_model,
+            self.original_model,
+            self._post_map,
+            self.config,
+            self._single_obj_var,
+            self._single_obj_coeff,
+            self._pure_integer_objective,
+        )
         self._native_tree = native_tree
         native_tree.init_pseudo_costs(self._pseudo_costs)
         native_tree.init_stats(self.stats)
         if self._incumbent_values is not None:
-            native_tree.update_cutoff(self._global_cutoff)
+            native_tree.update_cutoff(self._global_cutoff, self._incumbent_internal_obj)
 
         if root_dec.action == BranchAction.RESOLVE_TIGHTENED:
             deltas = (
@@ -503,6 +686,10 @@ class BranchAndCutSolver:
         if native_unres < self._min_unresolved_bound:
             self._min_unresolved_bound = native_unres
 
+        if self._proved_optimal_by_cutoff_recut and self._incumbent_values is not None:
+            self.stats.best_bound = self.stats.incumbent_obj
+            st = SolutionType.FEASIBLE if self.config.just_take_feasible else SolutionType.OPTIMUM
+            return SolveOutcome(st, self._relaxed_values, self._incumbent_values, self.stats)
         if self._hit_max_simplex:
             return SolveOutcome(SolutionType.MAX_NUM_SIMPLEX, self._relaxed_values, self._incumbent_values, self.stats)
         unresolved_bnd = self._min_unresolved_bound
@@ -1252,6 +1439,108 @@ class BranchAndCutSolver:
             return False
         return self._try_update_incumbent(candidate, from_heuristic=False)
 
+    def _try_prove_optimal_via_global_cutoff_cuts(self) -> bool:
+        """Global optimality proof check when a new incumbent strictly tightens a single-variable objective bound."""
+        base_m = self._presolved_model_ref if self._presolved_model_ref is not None else self._tree_model
+        if base_m is None or self._saved_root_lb is None or self._saved_root_ub is None or self._single_obj_var < 0:
+            return False
+        g_lb = self._saved_root_lb.copy()
+        g_ub = self._saved_root_ub.copy()
+        if not self._apply_objective_cutoff_to_bounds(base_m, g_lb, g_ub):
+            return False
+        if g_lb[self._single_obj_var] > g_ub[self._single_obj_var] + self.config.primal_tol:
+            return True
+        g_solver = DualSimplexSolver(base_m, self.config)
+        t_lp = time.perf_counter_ns()
+        res = g_solver.warm_start_solve(None, g_lb, g_ub, self.config.max_lp_iterations, False)
+        dt_ns = time.perf_counter_ns() - t_lp
+        if self._native_tree is not None:
+            self._native_tree.add_lp_stat(res.iterations, dt_ns)
+        else:
+            self.stats.lp_time_nanos += dt_ns
+            self.stats.lp_solves += 1
+            self.stats.simplex_iterations += res.iterations
+        if res.status == LpStatus.INFEASIBLE:
+            return True
+        if res.status != LpStatus.OPTIMAL or res.primal_values is None:
+            return False
+        if res.obj_val >= self._global_cutoff - 1e-9:
+            return True
+        if not self.config.enable_cuts or base_m.num_rows == 0:
+            return False
+        g_cut_mgr = CutManager(base_m, self.config, self._conflict_graph, self._vub_map, self.stats)
+        for _cr in range(6):
+            new_cuts = g_cut_mgr.separate(g_solver, res.primal_values, g_lb, g_ub, True)
+            if not new_cuts:
+                break
+            t_lp = time.perf_counter_ns()
+            next_res = g_solver.add_cuts_and_reoptimize(new_cuts, self.config.max_lp_iterations)
+            dt_ns = time.perf_counter_ns() - t_lp
+            if self._native_tree is not None:
+                self._native_tree.add_lp_stat(next_res.iterations, dt_ns)
+            else:
+                self.stats.lp_time_nanos += dt_ns
+                self.stats.lp_solves += 1
+                self.stats.simplex_iterations += next_res.iterations
+            if next_res.status == LpStatus.INFEASIBLE:
+                return True
+            if next_res.status != LpStatus.OPTIMAL or next_res.primal_values is None:
+                break
+            res = next_res
+            if res.obj_val >= self._global_cutoff - 1e-9:
+                return True
+        return False
+
+    def _try_global_cutoff_recut_callback(self) -> bool:
+        if (
+            self._single_obj_var < 0
+            or self._incumbent_values is None
+            or self._saved_root_lb is None
+            or self._cutoff_recut_count >= 6
+        ):
+            return False
+        if not self._cutoff_recut_lock.acquire(blocking=False):
+            return False
+        try:
+            if self._cutoff_recut_count >= 6 or self._proved_optimal_by_cutoff_recut:
+                return self._proved_optimal_by_cutoff_recut
+            self._cutoff_recut_count += 1
+            if self._try_prove_optimal_via_global_cutoff_cuts():
+                self._proved_optimal_by_cutoff_recut = True
+                if self._native_tree is not None:
+                    self._native_tree.request_stop()
+                return True
+            return False
+        finally:
+            self._cutoff_recut_lock.release()
+
+    def _apply_objective_cutoff_to_bounds(self, model: MipModel, lb: np.ndarray, ub: np.ndarray) -> bool:
+        if self._incumbent_values is None or self._single_obj_var < 0 or self._single_obj_var >= len(lb):
+            return False
+        cut_target = (
+            float(np.rint(self._incumbent_internal_obj)) - 1.0
+            if self._pure_integer_objective
+            else (self._incumbent_internal_obj - 1e-9)
+        )
+        rhs_cut = cut_target - float(model.obj_offset)
+        tightened = False
+        j = self._single_obj_var
+        if self._single_obj_coeff < -1e-12:
+            new_lb = rhs_cut / self._single_obj_coeff
+            if model.var_type[j] != VAR_CONTINUOUS:
+                new_lb = math.ceil(new_lb - 1e-9) if self._pure_integer_objective else math.ceil(new_lb - 1e-6)
+            if new_lb > lb[j] + 1e-9:
+                lb[j] = new_lb
+                tightened = True
+        elif self._single_obj_coeff > 1e-12:
+            new_ub = rhs_cut / self._single_obj_coeff
+            if model.var_type[j] != VAR_CONTINUOUS:
+                new_ub = math.floor(new_ub + 1e-9) if self._pure_integer_objective else math.floor(new_ub + 1e-6)
+            if new_ub < ub[j] - 1e-9:
+                ub[j] = new_ub
+                tightened = True
+        return tightened
+
     def _try_update_incumbent(self, orig_x: np.ndarray, from_heuristic: bool) -> bool:
         with self._incumbent_lock:
             if not self.original_model.verify_feasibility(orig_x, self.config):
@@ -1264,6 +1553,7 @@ class BranchAndCutSolver:
             if self._incumbent_values is None or int_obj < self._incumbent_internal_obj - 1e-11:
                 self._incumbent_values = candidate.copy()
                 self._incumbent_internal_obj = int_obj
+                self._incumbent_version += 1
                 self.stats.incumbent_obj = orig_obj
                 if from_heuristic:
                     self.stats.heuristic_solutions += 1
@@ -1279,7 +1569,7 @@ class BranchAndCutSolver:
                     if self.config.just_take_feasible:
                         self._queue.request_stop()
                 if self._native_tree is not None:
-                    self._native_tree.update_cutoff(self._global_cutoff)
+                    self._native_tree.update_cutoff(self._global_cutoff, self._incumbent_internal_obj)
                     if self.config.just_take_feasible:
                         self._native_tree.request_stop()
             return True
@@ -1392,6 +1682,9 @@ class _NativeWorkerCallbacks:
 
     def submit_heuristic_orig(self, orig_cand_arr: np.ndarray) -> None:
         self._owner._try_update_incumbent(orig_cand_arr, from_heuristic=True)
+
+    def try_global_cutoff_recut(self) -> bool:
+        return self._owner._try_global_cutoff_recut_callback()
 
     def try_rins(self, work_x_arr: np.ndarray) -> None:
         owner = self._owner

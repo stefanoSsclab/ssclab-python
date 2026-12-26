@@ -246,6 +246,7 @@ public:
     alignas(64) std::atomic<bool> stop_requested{false};
     std::atomic<bool> has_incumbent{false};
     std::atomic<double> global_cutoff{std::numeric_limits<double>::infinity()};
+    std::atomic<double> incumbent_internal_obj{std::numeric_limits<double>::infinity()};
     std::atomic<int64_t> incumbent_version{0};
 
     // Write-heavy counters on a separate cache line
@@ -288,6 +289,10 @@ public:
 
     inline double get_global_cutoff() const noexcept {
         return global_cutoff.load(std::memory_order_acquire);
+    }
+
+    inline double get_incumbent_internal_obj() const noexcept {
+        return incumbent_internal_obj.load(std::memory_order_acquire);
     }
 
     inline int64_t get_incumbent_version() const noexcept {
@@ -333,9 +338,13 @@ public:
         cv_.notify_one();
     }
 
-    void update_cutoff(double new_cutoff) {
+    void update_cutoff(double new_cutoff, double new_inc_obj = std::numeric_limits<double>::infinity()) {
         std::lock_guard<std::mutex> lk(mtx_);
         has_incumbent.store(true, std::memory_order_release);
+        double cur_inc = incumbent_internal_obj.load(std::memory_order_relaxed);
+        if (new_inc_obj < cur_inc) {
+            incumbent_internal_obj.store(new_inc_obj, std::memory_order_release);
+        }
         double cur = global_cutoff.load(std::memory_order_relaxed);
         if (new_cutoff < cur) {
             global_cutoff.store(new_cutoff, std::memory_order_release);

@@ -21,7 +21,7 @@ from ssclab.model import (
 
 
 class PostsolveMap:
-    """Maps between original and presolved variable/row indices."""
+    """Maps between original and presolved variable/row indices, plus LIFO affine substitutions."""
 
     def __init__(
         self,
@@ -32,6 +32,10 @@ class PostsolveMap:
         orig_fixed_values: np.ndarray,
         orig_num_rows: int = 0,
         presolved_row_to_orig: np.ndarray | None = None,
+        sub_elim: np.ndarray | None = None,
+        sub_keep: np.ndarray | None = None,
+        sub_alpha: np.ndarray | None = None,
+        sub_beta: np.ndarray | None = None,
     ) -> None:
         self.orig_num_vars = int(orig_num_vars)
         self.presolved_num_vars = int(presolved_num_vars)
@@ -40,14 +44,45 @@ class PostsolveMap:
         self.orig_fixed_values = np.ascontiguousarray(orig_fixed_values, dtype=np.float64)
         self.orig_num_rows = int(orig_num_rows)
         self.presolved_row_to_orig = presolved_row_to_orig
+        self.sub_elim = (
+            np.ascontiguousarray(sub_elim, dtype=np.int32)
+            if sub_elim is not None and len(sub_elim) > 0
+            else np.empty(0, dtype=np.int32)
+        )
+        self.sub_keep = (
+            np.ascontiguousarray(sub_keep, dtype=np.int32)
+            if sub_keep is not None and len(sub_keep) > 0
+            else np.empty(0, dtype=np.int32)
+        )
+        self.sub_alpha = (
+            np.ascontiguousarray(sub_alpha, dtype=np.float64)
+            if sub_alpha is not None and len(sub_alpha) > 0
+            else np.empty(0, dtype=np.float64)
+        )
+        self.sub_beta = (
+            np.ascontiguousarray(sub_beta, dtype=np.float64)
+            if sub_beta is not None and len(sub_beta) > 0
+            else np.empty(0, dtype=np.float64)
+        )
 
     def unmap_solution(self, presolved_x: np.ndarray | None) -> np.ndarray:
         from ssclab._core._milp_kernels import unmap_solution_fast
 
-        if presolved_x is None:
-            return self.orig_fixed_values.copy()
-        px = np.ascontiguousarray(presolved_x, dtype=np.float64)
-        return unmap_solution_fast(px, self.orig_to_presolved, self.orig_fixed_values, self.orig_num_vars)
+        px = (
+            np.ascontiguousarray(presolved_x, dtype=np.float64)
+            if presolved_x is not None
+            else np.empty(0, dtype=np.float64)
+        )
+        return unmap_solution_fast(
+            px,
+            self.orig_to_presolved,
+            self.orig_fixed_values,
+            self.orig_num_vars,
+            self.sub_elim,
+            self.sub_keep,
+            self.sub_alpha,
+            self.sub_beta,
+        )
 
 
 class ConflictGraph:
@@ -187,12 +222,18 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
     stats.presolve_rows_before = m
     stats.presolve_cols_before = n
 
+    is_milp = orig.has_integer_or_binary_vars()
     col_fixed = np.zeros(n, dtype=np.bool_)
+    col_substituted = np.zeros(n, dtype=np.bool_)
     fixed_val = np.zeros(n, dtype=np.float64)
+    sub_elim_list: list[int] = []
+    sub_keep_list: list[int] = []
+    sub_alpha_list: list[float] = []
+    sub_beta_list: list[float] = []
     fixed_count = 0
     tighten_count = 0
 
-    for _pass in range(10):
+    for _pass in range(14):
         progress = False
 
         # 1. Integrality & Semicontinuous bound tightening + fixed variable check
@@ -560,8 +601,404 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
                 fixed_count += 1
                 progress = True
 
+        # 4. MILP-only safe doubleton equality substitution (continuous elim) + duplicate degree-1 VUB binary merge
+        if is_milp and not progress and _pass < 12 and n <= 20000 and m <= 20000:
+            col_deg = np.zeros(n, dtype=np.int32)
+            has_zero_const_vub = np.zeros(n, dtype=np.bool_)
+            col_rows_adj: list[list[int]] = [[] for _ in range(n)]
+            for i in range(m):
+                if not row_active[i]:
+                    continue
+                cols = r_cols[i]
+                vals = r_vals[i]
+                clen = len(cols)
+                for k in range(clen):
+                    cj = int(cols[k])
+                    col_deg[cj] += 1
+                    col_rows_adj[cj].append(i)
+                if clen == 2:
+                    j0, j1 = int(cols[0]), int(cols[1])
+                    b0 = (var_type[j0] == VAR_BINARY) or (
+                        var_type[j0] == VAR_INTEGER and lb[j0] >= -1e-9 and ub[j0] <= 1.0 + 1e-9
+                    )
+                    b1 = (var_type[j1] == VAR_BINARY) or (
+                        var_type[j1] == VAR_INTEGER and lb[j1] >= -1e-9 and ub[j1] <= 1.0 + 1e-9
+                    )
+                    if b0 != b1:
+                        cont_c = j1 if b0 else j0
+                        a_cont = float(vals[1] if b0 else vals[0])
+                        a_bin = float(vals[0] if b0 else vals[1])
+                        if lb[cont_c] >= -1e-9:
+                            if not math.isinf(r_rhs[i]) and a_cont > 1e-12 and a_bin < -1e-12 and abs(float(r_rhs[i]) / a_cont) <= 1e-9:
+                                has_zero_const_vub[cont_c] = True
+                            if not math.isinf(r_lhs[i]) and a_cont < -1e-12 and a_bin > 1e-12 and abs(float(r_lhs[i]) / a_cont) <= 1e-9:
+                                has_zero_const_vub[cont_c] = True
+
+            # 4a. Doubleton equality substitution: a0*x0 + a1*x1 = b
+            elim_this_pass = 0
+            for i in range(m):
+                if elim_this_pass >= 256:
+                    break
+                if not row_active[i]:
+                    continue
+                cols = r_cols[i]
+                if len(cols) != 2:
+                    continue
+                if math.isinf(r_lhs[i]) or math.isinf(r_rhs[i]) or abs(float(r_rhs[i]) - float(r_lhs[i])) > 1e-12:
+                    continue
+                j0, j1 = int(cols[0]), int(cols[1])
+                if j0 == j1 or col_fixed[j0] or col_fixed[j1] or col_substituted[j0] or col_substituted[j1]:
+                    continue
+                a0 = float(r_vals[i][0])
+                a1 = float(r_vals[i][1])
+                if abs(a0) <= 1e-10 or abs(a1) <= 1e-10:
+                    continue
+                b = 0.5 * (float(r_lhs[i]) + float(r_rhs[i]))
+                zero_rhs = abs(b) <= 1e-9
+
+                can0 = (var_type[j0] == VAR_CONTINUOUS) and not protected_var[j0] and col_deg[j0] <= 12
+                can1 = (var_type[j1] == VAR_CONTINUOUS) and not protected_var[j1] and col_deg[j1] <= 12
+                if not zero_rhs:
+                    if has_zero_const_vub[j0]:
+                        can0 = False
+                    if has_zero_const_vub[j1]:
+                        can1 = False
+                if not can0 and not can1:
+                    continue
+
+                if can0 and can1:
+                    if col_deg[j0] < col_deg[j1] or (
+                        col_deg[j0] == col_deg[j1] and not has_zero_const_vub[j0] and has_zero_const_vub[j1]
+                    ):
+                        x_elim, x_keep, a_elim, a_keep = j0, j1, a0, a1
+                    else:
+                        x_elim, x_keep, a_elim, a_keep = j1, j0, a1, a0
+                elif can0:
+                    x_elim, x_keep, a_elim, a_keep = j0, j1, a0, a1
+                else:
+                    x_elim, x_keep, a_elim, a_keep = j1, j0, a1, a0
+
+                alpha = -a_keep / a_elim
+                beta = b / a_elim
+                abs_alpha = abs(alpha)
+                if abs_alpha < 1e-4 or abs_alpha > 1e4 or abs(beta) > 1e9:
+                    continue
+
+                # Transfer bounds of x_elim onto x_keep
+                new_lo = float(lb[x_keep])
+                new_hi = float(ub[x_keep])
+                if alpha > 0.0:
+                    if not math.isinf(lb[x_elim]):
+                        new_lo = max(new_lo, (float(lb[x_elim]) - beta) / alpha)
+                    if not math.isinf(ub[x_elim]):
+                        new_hi = min(new_hi, (float(ub[x_elim]) - beta) / alpha)
+                else:
+                    if not math.isinf(ub[x_elim]):
+                        new_lo = max(new_lo, (float(ub[x_elim]) - beta) / alpha)
+                    if not math.isinf(lb[x_elim]):
+                        new_hi = min(new_hi, (float(lb[x_elim]) - beta) / alpha)
+                if var_type[x_keep] != VAR_CONTINUOUS and not is_semi[x_keep]:
+                    if not math.isinf(new_lo):
+                        new_lo = math.ceil(new_lo - 1e-9)
+                    if not math.isinf(new_hi):
+                        new_hi = math.floor(new_hi + 1e-9)
+                if new_lo > new_hi + p_tol:
+                    stats.presolve_time_nanos += time.perf_counter_ns() - t0
+                    return PresolveResult(True, None, None, None, None)
+                if new_lo > lb[x_keep] + 1e-9:
+                    lb[x_keep] = new_lo
+                    tighten_count += 1
+                if new_hi < ub[x_keep] - 1e-9:
+                    ub[x_keep] = new_hi
+                    tighten_count += 1
+
+                # Transfer objective
+                obj_offset += float(obj[x_elim]) * beta
+                obj[x_keep] += float(obj[x_elim]) * alpha
+                obj[x_elim] = 0.0
+
+                # Deactivate doubleton row and substitute x_elim in all other active rows containing it
+                row_active[i] = False
+                col_deg[x_keep] -= 1
+                seen_rows: set[int] = set()
+                for r in col_rows_adj[x_elim]:
+                    if r in seen_rows or not row_active[r]:
+                        continue
+                    seen_rows.add(r)
+                    rc = r_cols[r]
+                    rv = r_vals[r]
+                    pos_elim = -1
+                    pos_keep = -1
+                    for k in range(len(rc)):
+                        ck = int(rc[k])
+                        if ck == x_elim:
+                            pos_elim = k
+                        elif ck == x_keep:
+                            pos_keep = k
+                    if pos_elim < 0:
+                        continue
+                    c = float(rv[pos_elim])
+                    rhs_shift = c * beta
+                    if not math.isinf(r_lhs[r]):
+                        r_lhs[r] -= rhs_shift
+                    if not math.isinf(r_rhs[r]):
+                        r_rhs[r] -= rhs_shift
+                    add_to_keep = c * alpha
+                    if pos_keep >= 0:
+                        rv[pos_keep] += add_to_keep
+                        nc_list: list[int] = []
+                        nv_list: list[float] = []
+                        for k in range(len(rc)):
+                            if k == pos_elim:
+                                continue
+                            vk = float(rv[k])
+                            if abs(vk) > 1e-13:
+                                nc_list.append(int(rc[k]))
+                                nv_list.append(vk)
+                            elif k == pos_keep:
+                                col_deg[x_keep] -= 1
+                        r_cols[r] = np.array(nc_list, dtype=np.int32)
+                        r_vals[r] = np.array(nv_list, dtype=np.float64)
+                    else:
+                        rc[pos_elim] = x_keep
+                        rv[pos_elim] = add_to_keep
+                        col_deg[x_keep] += 1
+                        col_rows_adj[x_keep].append(r)
+
+                col_fixed[x_elim] = True
+                col_substituted[x_elim] = True
+                fixed_val[x_elim] = 0.0
+                sub_elim_list.append(x_elim)
+                sub_keep_list.append(x_keep)
+                sub_alpha_list.append(alpha)
+                sub_beta_list.append(beta)
+                fixed_count += 1
+                elim_this_pass += 1
+                progress = True
+
+            # 4b. Merge duplicate degree-1 VUB binaries on the same continuous variable x >= 0
+            if not progress:
+                first_vub_row = np.full(n, -1, dtype=np.int32)
+                first_vub_bin = np.full(n, -1, dtype=np.int32)
+                first_vub_u = np.zeros(n, dtype=np.float64)
+                for i in range(m):
+                    if not row_active[i]:
+                        continue
+                    cols = r_cols[i]
+                    if len(cols) != 2:
+                        continue
+                    is_pure_le = math.isinf(r_lhs[i]) and not math.isinf(r_rhs[i])
+                    is_pure_ge = math.isinf(r_rhs[i]) and not math.isinf(r_lhs[i])
+                    if not is_pure_le and not is_pure_ge:
+                        continue
+                    j0, j1 = int(cols[0]), int(cols[1])
+                    a0, a1 = float(r_vals[i][0]), float(r_vals[i][1])
+                    b0 = (
+                        var_type[j0] == VAR_BINARY
+                        and not protected_var[j0]
+                        and lb[j0] >= -1e-9
+                        and ub[j0] <= 1.0 + 1e-9
+                        and ub[j0] - lb[j0] > 0.5
+                    )
+                    b1 = (
+                        var_type[j1] == VAR_BINARY
+                        and not protected_var[j1]
+                        and lb[j1] >= -1e-9
+                        and ub[j1] <= 1.0 + 1e-9
+                        and ub[j1] - lb[j1] > 0.5
+                    )
+                    if b0 == b1:
+                        continue
+                    cont_c = j1 if b0 else j0
+                    bin_c = j0 if b0 else j1
+                    a_cont = a1 if b0 else a0
+                    a_bin = a0 if b0 else a1
+                    if var_type[cont_c] != VAR_CONTINUOUS or col_fixed[cont_c] or col_substituted[cont_c] or lb[cont_c] < -1e-9:
+                        continue
+                    if col_deg[bin_c] != 1 or col_fixed[bin_c] or col_substituted[bin_c] or obj[bin_c] < -1e-12:
+                        continue
+                    u = -1.0
+                    if is_pure_le and a_cont > 1e-12 and a_bin < -1e-12 and abs(float(r_rhs[i]) / a_cont) <= 1e-9:
+                        u = -a_bin / a_cont
+                    elif is_pure_ge and a_cont < -1e-12 and a_bin > 1e-12 and abs(float(r_lhs[i]) / a_cont) <= 1e-9:
+                        u = a_bin / (-a_cont)
+                    if u <= 1e-12:
+                        continue
+                    if first_vub_row[cont_c] < 0:
+                        first_vub_row[cont_c] = i
+                        first_vub_bin[cont_c] = bin_c
+                        first_vub_u[cont_c] = u
+                    else:
+                        r_keep = int(first_vub_row[cont_c])
+                        y_keep = int(first_vub_bin[cont_c])
+                        if y_keep == bin_c:
+                            continue
+                        u_min = min(float(first_vub_u[cont_c]), u)
+                        first_vub_u[cont_c] = u_min
+
+                        r_cols[r_keep] = np.array([cont_c, y_keep], dtype=np.int32)
+                        r_vals[r_keep] = np.array([1.0, -u_min], dtype=np.float64)
+                        r_lhs[r_keep] = -math.inf
+                        r_rhs[r_keep] = 0.0
+
+                        obj[y_keep] += obj[bin_c]
+                        obj[bin_c] = 0.0
+                        row_active[i] = False
+                        col_fixed[bin_c] = True
+                        col_substituted[bin_c] = True
+                        fixed_val[bin_c] = 0.0
+                        sub_elim_list.append(bin_c)
+                        sub_keep_list.append(y_keep)
+                        sub_alpha_list.append(1.0)
+                        sub_beta_list.append(0.0)
+                        fixed_count += 1
+                        progress = True
+
         if not progress:
             break
+
+    # 5. MILP-only Implied-Integer Detection (equality & objective-locked bottleneck variables)
+    if is_milp:
+        up_l = np.zeros(n, dtype=np.int32)
+        dn_l = np.zeros(n, dtype=np.int32)
+        for i in range(m):
+            if not row_active[i]:
+                continue
+            h_l = not math.isinf(r_lhs[i])
+            h_r = not math.isinf(r_rhs[i])
+            cols = r_cols[i]
+            vals = r_vals[i]
+            for k in range(len(cols)):
+                j = int(cols[k])
+                a = float(vals[k])
+                if h_r:
+                    if a > 0.0:
+                        up_l[j] += 1
+                    elif a < 0.0:
+                        dn_l[j] += 1
+                if h_l:
+                    if a > 0.0:
+                        dn_l[j] += 1
+                    elif a < 0.0:
+                        up_l[j] += 1
+
+        for _imp_pass in range(2):
+            promoted = False
+            # Case A: Equality row with |a_j| == 1 and all other vars integer/binary with integer coeffs & integer RHS
+            for i in range(m):
+                if not row_active[i]:
+                    continue
+                if math.isinf(r_lhs[i]) or math.isinf(r_rhs[i]) or abs(float(r_rhs[i]) - float(r_lhs[i])) > 1e-12:
+                    continue
+                b = 0.5 * (float(r_lhs[i]) + float(r_rhs[i]))
+                if abs(b - round(b)) > 1e-11:
+                    continue
+                cols = r_cols[i]
+                vals = r_vals[i]
+                cont_var = -1
+                cont_a = 0.0
+                ok = True
+                for k in range(len(cols)):
+                    j = int(cols[k])
+                    if col_fixed[j]:
+                        continue
+                    a = float(vals[k])
+                    if var_type[j] == VAR_CONTINUOUS:
+                        if cont_var >= 0 or is_semi[j] or protected_var[j]:
+                            ok = False
+                            break
+                        cont_var = j
+                        cont_a = a
+                    elif abs(a - round(a)) > 1e-11:
+                        ok = False
+                        break
+                if ok and cont_var >= 0 and abs(abs(cont_a) - 1.0) <= 1e-11:
+                    var_type[cont_var] = VAR_INTEGER
+                    if not math.isinf(lb[cont_var]):
+                        lb[cont_var] = math.ceil(float(lb[cont_var]) - 1e-9)
+                    if not math.isinf(ub[cont_var]):
+                        ub[cont_var] = math.floor(float(ub[cont_var]) + 1e-9)
+                    if lb[cont_var] > ub[cont_var] + p_tol:
+                        stats.presolve_time_nanos += time.perf_counter_ns() - t0
+                        return PresolveResult(True, None, None, None, None)
+                    if lb[cont_var] >= -1e-9 and ub[cont_var] <= 1.0 + 1e-9:
+                        var_type[cont_var] = VAR_BINARY
+                    promoted = True
+
+            # Case B: Objective-locked bottleneck/min-max/max-min continuous variable
+            cand_imp = np.zeros(n, dtype=np.bool_)
+            cand_cnt = 0
+            for j in range(n):
+                if col_fixed[j] or var_type[j] != VAR_CONTINUOUS or is_semi[j] or protected_var[j]:
+                    continue
+                push_up = (
+                    obj[j] < -1e-12
+                    and dn_l[j] == 0
+                    and up_l[j] >= 1
+                    and (math.isinf(ub[j]) or abs(float(ub[j]) - round(float(ub[j]))) <= 1e-11)
+                )
+                push_dn = (
+                    obj[j] > 1e-12
+                    and up_l[j] == 0
+                    and dn_l[j] >= 1
+                    and (math.isinf(lb[j]) or abs(float(lb[j]) - round(float(lb[j]))) <= 1e-11)
+                )
+                if push_up or push_dn:
+                    cand_imp[j] = True
+                    cand_cnt += 1
+
+            if cand_cnt > 0:
+                for i in range(m):
+                    if not row_active[i]:
+                        continue
+                    cols = r_cols[i]
+                    vals = r_vals[i]
+                    touches_cand = False
+                    for k in range(len(cols)):
+                        if cand_imp[int(cols[k])]:
+                            touches_cand = True
+                            break
+                    if not touches_cand:
+                        continue
+                    rhs_int = math.isinf(r_rhs[i]) or abs(float(r_rhs[i]) - round(float(r_rhs[i]))) <= 1e-11
+                    lhs_int = math.isinf(r_lhs[i]) or abs(float(r_lhs[i]) - round(float(r_lhs[i]))) <= 1e-11
+                    cont_in_row = 0
+                    all_other_int = rhs_int and lhs_int
+                    if all_other_int:
+                        for k in range(len(cols)):
+                            j = int(cols[k])
+                            if col_fixed[j]:
+                                continue
+                            a = float(vals[k])
+                            if var_type[j] == VAR_CONTINUOUS:
+                                cont_in_row += 1
+                                if abs(abs(a) - 1.0) > 1e-11:
+                                    all_other_int = False
+                                    break
+                            elif abs(a - round(a)) > 1e-11:
+                                all_other_int = False
+                                break
+                    if not all_other_int or cont_in_row != 1:
+                        for k in range(len(cols)):
+                            cand_imp[int(cols[k])] = False
+
+                for j in range(n):
+                    if cand_imp[j]:
+                        var_type[j] = VAR_INTEGER
+                        if not math.isinf(lb[j]):
+                            lb[j] = math.ceil(float(lb[j]) - 1e-9)
+                        if not math.isinf(ub[j]):
+                            ub[j] = math.floor(float(ub[j]) + 1e-9)
+                        if lb[j] > ub[j] + p_tol:
+                            stats.presolve_time_nanos += time.perf_counter_ns() - t0
+                            return PresolveResult(True, None, None, None, None)
+                        if lb[j] >= -1e-9 and ub[j] <= 1.0 + 1e-9:
+                            var_type[j] = VAR_BINARY
+                        tighten_count += 1
+                        promoted = True
+
+            if not promoted:
+                break
 
     # Compact remaining non-fixed variables
     orig_to_presolved = np.full(n, -1, dtype=np.int32)
@@ -634,7 +1071,17 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
     )
 
     post_map = PostsolveMap(
-        n, p_vars, orig_to_presolved, presolved_to_orig, fixed_val, m, presolved_row_to_orig
+        n,
+        p_vars,
+        orig_to_presolved,
+        presolved_to_orig,
+        fixed_val,
+        m,
+        presolved_row_to_orig,
+        np.array(sub_elim_list, dtype=np.int32) if sub_elim_list else None,
+        np.array(sub_keep_list, dtype=np.int32) if sub_keep_list else None,
+        np.array(sub_alpha_list, dtype=np.float64) if sub_alpha_list else None,
+        np.array(sub_beta_list, dtype=np.float64) if sub_beta_list else None,
     )
 
     has_binary = bool(np.any(presolved_model.var_type == VAR_BINARY)) if p_vars > 0 else False

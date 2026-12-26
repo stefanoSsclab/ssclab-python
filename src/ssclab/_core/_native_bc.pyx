@@ -2,7 +2,7 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True
 """Native C++17 nogil Branch-and-Cut tree, queue, pseudo-cost table, and worker engine."""
 
-from libc.math cimport ceil, fabs, floor, isinf, isfinite, INFINITY
+from libc.math cimport ceil, fabs, floor, isinf, isfinite, rint, INFINITY
 from libc.stdint cimport int64_t, uint8_t
 from libc.stdlib cimport malloc, free
 from libcpp cimport bool as cpp_bool
@@ -94,12 +94,13 @@ cdef extern from "_native_tree.hpp" namespace "ssclab_native" nogil:
         cpp_bool is_stop_requested() noexcept
         cpp_bool get_has_incumbent() noexcept
         double get_global_cutoff() noexcept
+        double get_incumbent_internal_obj() noexcept
         int64_t get_incumbent_version() noexcept
         int get_live_nodes() noexcept
         int64_t get_approx_bytes() noexcept
         atomic_int64* mem_counter_ptr() noexcept
         void push_owned(NativeSearchNode* node) except +
-        void update_cutoff(double new_cutoff) except +
+        void update_cutoff(double new_cutoff, double new_inc_obj) except +
         void request_stop() except +
         void clear_on_abort() except +
         void mark_worker_finished() except +
@@ -221,6 +222,11 @@ cdef class NativeBCTree:
     cdef int o_num_rows
     cdef const int* orig_to_presolved
     cdef const double* orig_fixed_values
+    cdef const int* sub_elim
+    cdef const int* sub_keep
+    cdef const double* sub_alpha
+    cdef const double* sub_beta
+    cdef int sub_count
     cdef const double* o_lb
     cdef const double* o_ub
     cdef const signed char* o_var_type
@@ -232,6 +238,12 @@ cdef class NativeBCTree:
     cdef const double* o_csr_val
     cdef const double* o_row_lhs
     cdef const double* o_row_rhs
+
+    # Single-variable objective cutoff tightening metadata
+    cdef int single_obj_var
+    cdef double single_obj_coeff
+    cdef double obj_offset
+    cdef bint pure_integer_objective
 
     # Cached SolverConfig scalars for nogil loop
     cdef double primal_tol
@@ -261,14 +273,23 @@ cdef class NativeBCTree:
         self.pc = NULL
         self.stats = NULL
 
-    def __init__(self, tree_model, original_model, post_map, config):
+    def __init__(
+        self,
+        tree_model,
+        original_model,
+        post_map,
+        config,
+        int single_obj_var=-1,
+        double single_obj_coeff=0.0,
+        bint pure_integer_objective=False,
+    ):
         cdef double[::1] p_lb_v, p_ub_v, p_obj_v, p_sl_v
         cdef signed char[::1] p_vt_v
         cdef unsigned char[::1] p_sc_v
         cdef int[::1] p_ul_v, p_dl_v
 
-        cdef int[::1] o2p_v
-        cdef double[::1] ofix_v, o_lb_v, o_ub_v, o_sl_v, o_su_v, o_cv_v, o_lhs_v, o_rhs_v
+        cdef int[::1] o2p_v, se_v, sk_v
+        cdef double[::1] ofix_v, sa_v, sb_v, o_lb_v, o_ub_v, o_sl_v, o_su_v, o_cv_v, o_lhs_v, o_rhs_v
         cdef signed char[::1] o_vt_v
         cdef unsigned char[::1] o_sc_v
         cdef int[::1] o_rp_v, o_ci_v
@@ -276,6 +297,10 @@ cdef class NativeBCTree:
         self.p_num_vars = <int>tree_model.num_vars
         self.o_num_vars = <int>original_model.num_vars
         self.o_num_rows = <int>original_model.num_rows
+        self.single_obj_var = single_obj_var
+        self.single_obj_coeff = single_obj_coeff
+        self.obj_offset = <double>tree_model.obj_offset
+        self.pure_integer_objective = pure_integer_objective
 
         p_lb_arr = np.ascontiguousarray(tree_model.lb, dtype=np.float64)
         p_ub_arr = np.ascontiguousarray(tree_model.ub, dtype=np.float64)
@@ -289,6 +314,10 @@ cdef class NativeBCTree:
 
         o2p_arr = np.ascontiguousarray(post_map.orig_to_presolved, dtype=np.int32)
         ofix_arr = np.ascontiguousarray(post_map.orig_fixed_values, dtype=np.float64)
+        se_arr = np.ascontiguousarray(post_map.sub_elim, dtype=np.int32)
+        sk_arr = np.ascontiguousarray(post_map.sub_keep, dtype=np.int32)
+        sa_arr = np.ascontiguousarray(post_map.sub_alpha, dtype=np.float64)
+        sb_arr = np.ascontiguousarray(post_map.sub_beta, dtype=np.float64)
         o_lb_arr = np.ascontiguousarray(original_model.lb, dtype=np.float64)
         o_ub_arr = np.ascontiguousarray(original_model.ub, dtype=np.float64)
         o_vt_arr = np.ascontiguousarray(original_model.var_type, dtype=np.int8)
@@ -304,7 +333,8 @@ cdef class NativeBCTree:
 
         self._keep_refs = (
             p_lb_arr, p_ub_arr, p_obj_arr, p_vt_arr, p_sc_arr, p_sl_arr, p_ul_arr, p_dl_arr,
-            o2p_arr, ofix_arr, o_lb_arr, o_ub_arr, o_vt_arr, o_sc_arr, o_sl_arr, o_su_arr,
+            o2p_arr, ofix_arr, se_arr, sk_arr, sa_arr, sb_arr,
+            o_lb_arr, o_ub_arr, o_vt_arr, o_sc_arr, o_sl_arr, o_su_arr,
             o_rp_arr, o_ci_arr, o_cv_arr, o_lhs_arr, o_rhs_arr,
         )
 
@@ -328,6 +358,10 @@ cdef class NativeBCTree:
 
         o2p_v = o2p_arr
         ofix_v = ofix_arr
+        se_v = se_arr
+        sk_v = sk_arr
+        sa_v = sa_arr
+        sb_v = sb_arr
         o_lb_v = o_lb_arr
         o_ub_v = o_ub_arr
         o_vt_v = o_vt_arr
@@ -342,6 +376,11 @@ cdef class NativeBCTree:
 
         self.orig_to_presolved = &o2p_v[0] if self.o_num_vars > 0 else NULL
         self.orig_fixed_values = &ofix_v[0] if self.o_num_vars > 0 else NULL
+        self.sub_count = <int>se_v.shape[0]
+        self.sub_elim = &se_v[0] if self.sub_count > 0 else NULL
+        self.sub_keep = &sk_v[0] if self.sub_count > 0 else NULL
+        self.sub_alpha = &sa_v[0] if self.sub_count > 0 else NULL
+        self.sub_beta = &sb_v[0] if self.sub_count > 0 else NULL
         self.o_lb = &o_lb_v[0] if self.o_num_vars > 0 else NULL
         self.o_ub = &o_ub_v[0] if self.o_num_vars > 0 else NULL
         self.o_var_type = &o_vt_v[0] if self.o_num_vars > 0 else NULL
@@ -438,8 +477,8 @@ cdef class NativeBCTree:
     def add_lp_stat(self, int64_t iters, int64_t dt_ns) -> None:
         self.stats.add_lp_solve(iters, dt_ns)
 
-    def update_cutoff(self, double new_cutoff) -> None:
-        self.queue.update_cutoff(new_cutoff)
+    def update_cutoff(self, double new_cutoff, double new_inc_obj=INFINITY) -> None:
+        self.queue.update_cutoff(new_cutoff, new_inc_obj)
 
     def request_stop(self) -> None:
         self.queue.request_stop()
@@ -671,8 +710,14 @@ cdef class NativeBCTree:
         cdef int max_ext_depth = 0
 
         cdef int64_t last_seen_inc_ver = self.queue.get_incumbent_version()
+        cdef int64_t last_cutoff_checked_ver = last_seen_inc_ver
         cdef int64_t cur_inc_ver = 0
         cdef int64_t ver_before = 0
+        cdef double inc_obj_val = INFINITY
+        cdef double cut_target = 0.0
+        cdef double rhs_cut = 0.0
+        cdef double new_obj_bnd = 0.0
+        cdef bint proved_opt = False
         cdef int64_t rounding_mask_no_inc = self.rounding_initial_mask_no_inc
         cdef int64_t rounding_mask_with_inc = self.rounding_initial_mask_with_inc
         cdef int64_t active_round_mask = 0
@@ -753,6 +798,32 @@ cdef class NativeBCTree:
                         cur_bounds = current.bounds
                         retain_delta(cur_bounds)
                         materialize_delta_bounds(cur_bounds, self.p_root_lb, self.p_root_ub, work_lb, work_ub, n)
+
+                        # Single-variable objective cutoff bound tightening (e.g. min-max / bottleneck MILP)
+                        if self.single_obj_var >= 0 and self.single_obj_var < n and self.queue.get_has_incumbent():
+                            inc_obj_val = self.queue.get_incumbent_internal_obj()
+                            if isfinite(inc_obj_val):
+                                cut_target = (rint(inc_obj_val) - 1.0) if self.pure_integer_objective else (inc_obj_val - 1e-9)
+                                rhs_cut = cut_target - self.obj_offset
+                                if self.single_obj_coeff < -1e-12:
+                                    new_obj_bnd = rhs_cut / self.single_obj_coeff
+                                    if self.p_var_type[self.single_obj_var] != 0:
+                                        new_obj_bnd = ceil(new_obj_bnd - 1e-9) if self.pure_integer_objective else ceil(new_obj_bnd - 1e-6)
+                                    if new_obj_bnd > work_lb[self.single_obj_var] + 1e-9:
+                                        work_lb[self.single_obj_var] = new_obj_bnd
+                                elif self.single_obj_coeff > 1e-12:
+                                    new_obj_bnd = rhs_cut / self.single_obj_coeff
+                                    if self.p_var_type[self.single_obj_var] != 0:
+                                        new_obj_bnd = floor(new_obj_bnd + 1e-9) if self.pure_integer_objective else floor(new_obj_bnd + 1e-6)
+                                    if new_obj_bnd < work_ub[self.single_obj_var] - 1e-9:
+                                        work_ub[self.single_obj_var] = new_obj_bnd
+                                if work_lb[self.single_obj_var] > work_ub[self.single_obj_var] + self.primal_tol:
+                                    loc_pruned_bnd += 1
+                                    release_delta(cur_bounds)
+                                    cur_bounds = NULL
+                                    release_node(current)
+                                    current = NULL
+                                    continue
 
                         # Pre-LP local domain propagation (FBBT/VUB + ConflictGraph)
                         if cur_bounds != NULL and has_prop:
@@ -984,6 +1055,21 @@ cdef class NativeBCTree:
                             with gil:
                                 accepted = <bint>cb_handler.try_integer_candidate(work_x_arr)
                             if accepted:
+                                if (
+                                    self.single_obj_var >= 0
+                                    and not self.queue.is_stop_requested()
+                                ):
+                                    cur_inc_ver = self.queue.get_incumbent_version()
+                                    if cur_inc_ver != last_cutoff_checked_ver:
+                                        last_cutoff_checked_ver = cur_inc_ver
+                                        with gil:
+                                            proved_opt = <bint>cb_handler.try_global_cutoff_recut()
+                                        if proved_opt:
+                                            release_delta(cur_bounds)
+                                            cur_bounds = NULL
+                                            release_node(current)
+                                            current = NULL
+                                            break
                                 release_delta(cur_bounds)
                                 cur_bounds = NULL
                                 release_node(current)
@@ -1014,6 +1100,7 @@ cdef class NativeBCTree:
                                     work_x, n, self.p_var_type, self.p_is_semicont, self.p_semi_lower,
                                     work_lb, work_ub, self.p_up_locks, self.p_down_locks,
                                     self.orig_to_presolved, self.orig_fixed_values,
+                                    self.sub_elim, self.sub_keep, self.sub_alpha, self.sub_beta, self.sub_count,
                                     self.o_num_vars, self.o_num_rows,
                                     self.o_lb, self.o_ub, self.o_var_type, self.o_is_semicont,
                                     self.o_semi_lower, self.o_semi_upper,
@@ -1058,6 +1145,23 @@ cdef class NativeBCTree:
                                                 rounding_mask_no_inc = (rounding_mask_no_inc << 1) | 1
                                                 if rounding_mask_no_inc > 63:
                                                     rounding_mask_no_inc = 63
+
+                            if (
+                                self.single_obj_var >= 0
+                                and self.queue.get_has_incumbent()
+                                and not self.queue.is_stop_requested()
+                            ):
+                                cur_inc_ver = self.queue.get_incumbent_version()
+                                if cur_inc_ver != last_cutoff_checked_ver:
+                                    last_cutoff_checked_ver = cur_inc_ver
+                                    with gil:
+                                        proved_opt = <bint>cb_handler.try_global_cutoff_recut()
+                                    if proved_opt:
+                                        release_delta(cur_bounds)
+                                        cur_bounds = NULL
+                                        release_node(current)
+                                        current = NULL
+                                        break
 
                             if (
                                 self.enable_rins

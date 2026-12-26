@@ -66,6 +66,10 @@ def try_rounding(
         config.primal_tol,
         config.feas_check_tol,
         config.int_tol,
+        post_map.sub_elim,
+        post_map.sub_keep,
+        post_map.sub_alpha,
+        post_map.sub_beta,
     )
     if strategy == 0 or orig_cand is None:
         return None
@@ -110,7 +114,9 @@ def try_diving(
     cur_x = x_root_lp[:n].copy()
     cur_snap = snap
 
-    max_depth = min(max(10, int(config.root_diving_max_depth)), n + 5)
+    max_depth = min(max(60, int(config.root_diving_max_depth)), n + 5)
+    backtracks = 0
+    max_backtracks = 6
     for _step in range(max_depth):
         best_var = -1
         min_frac_dist = 1.0
@@ -139,20 +145,34 @@ def try_diving(
                     return orig_x
                 break
 
+        prev_lb = float(d_lb[best_var])
+        prev_ub = float(d_ub[best_var])
+        alt_target = math.nan
         if presolved.is_semicont[best_var] and cur_x[best_var] < presolved.semi_lower[best_var] - config.primal_tol:
             sl = float(presolved.semi_lower[best_var])
             if cur_x[best_var] < 0.5 * sl:
                 d_lb[best_var] = 0.0
                 d_ub[best_var] = 0.0
             else:
-                d_lb[best_var] = max(float(d_lb[best_var]), sl)
+                d_lb[best_var] = max(prev_lb, sl)
         else:
-            target = _clamp(float(np.rint(cur_x[best_var])), float(d_lb[best_var]), float(d_ub[best_var]))
+            fl = math.floor(float(cur_x[best_var]))
+            cl = math.ceil(float(cur_x[best_var]))
+            target = _clamp(float(np.rint(cur_x[best_var])), prev_lb, prev_ub)
+            other = cl if abs(target - fl) < 0.5 else fl
+            if other >= prev_lb - 1e-9 and other <= prev_ub + 1e-9 and abs(other - target) > 0.5:
+                alt_target = _clamp(other, prev_lb, prev_ub)
             d_lb[best_var] = target
             d_ub[best_var] = target
 
         res = solver.warm_start_solve(cur_snap, d_lb, d_ub, 250, True)
         stats.simplex_iterations += res.iterations
+        if res.status == LpStatus.INFEASIBLE and not math.isnan(alt_target) and backtracks < max_backtracks:
+            backtracks += 1
+            d_lb[best_var] = alt_target
+            d_ub[best_var] = alt_target
+            res = solver.warm_start_solve(cur_snap, d_lb, d_ub, 250, True)
+            stats.simplex_iterations += res.iterations
         if res.status != LpStatus.OPTIMAL or res.primal_values is None:
             break
         cur_x = res.primal_values
@@ -161,6 +181,87 @@ def try_diving(
     rounded = try_rounding(presolved, original, post_map, cur_x, d_lb, d_ub, config)
     _restore_solver(solver, saved_rows, snap, node_lb, node_ub)
     return rounded
+
+
+def try_partition_rounding(
+    solver: DualSimplexSolver,
+    presolved: MipModel,
+    original: MipModel,
+    post_map: PostsolveMap,
+    x_lp: np.ndarray | None,
+    node_lb: np.ndarray,
+    node_ub: np.ndarray,
+    snap: BasisSnapshot | None,
+    config: SolverConfig,
+    stats: SolverStats,
+) -> np.ndarray | None:
+    """Set-partitioning / GUB-aware rounding at the root node."""
+    n = presolved.num_vars
+    m = presolved.num_rows
+    if n == 0 or m < 4 or x_lp is None:
+        return None
+
+    part_rows: list[int] = []
+    for i in range(m):
+        lhs_i = float(presolved.row_lhs[i])
+        rhs_i = float(presolved.row_rhs[i])
+        if math.isinf(lhs_i) or math.isinf(rhs_i) or abs(lhs_i - 1.0) > 1e-9 or abs(rhs_i - 1.0) > 1e-9:
+            continue
+        cols = presolved.row_col_idx[i]
+        vals = presolved.row_val[i]
+        if len(cols) < 2:
+            continue
+        ok = True
+        for k in range(len(cols)):
+            j = int(cols[k])
+            if presolved.var_type[j] != VAR_BINARY or abs(float(vals[k]) - 1.0) > 1e-9:
+                ok = False
+                break
+        if ok:
+            part_rows.append(i)
+    if len(part_rows) < 4:
+        return None
+
+    saved_rows = solver.num_rows
+    d_lb = node_lb[:n].copy()
+    d_ub = node_ub[:n].copy()
+    assigned = np.zeros(n, dtype=np.bool_)
+
+    for r in part_rows:
+        cols = presolved.row_col_idx[r]
+        already_one = -1
+        best_col = -1
+        best_val = -1.0
+        for k in range(len(cols)):
+            j = int(cols[k])
+            if d_lb[j] > 0.5:
+                already_one = j
+                break
+            if d_ub[j] > 0.5 and not assigned[j] and float(x_lp[j]) > best_val:
+                best_val = float(x_lp[j])
+                best_col = j
+        pick = already_one if already_one >= 0 else best_col
+        if pick < 0:
+            return None
+        for k in range(len(cols)):
+            j = int(cols[k])
+            val = 1.0 if j == pick else 0.0
+            d_lb[j] = val
+            d_ub[j] = val
+            assigned[j] = True
+
+    res = solver.warm_start_solve(snap, d_lb, d_ub, 400, False)
+    stats.simplex_iterations += res.iterations
+    sol: np.ndarray | None = None
+    if res.status == LpStatus.OPTIMAL and res.primal_values is not None:
+        orig_cand = post_map.unmap_solution(res.primal_values)
+        original.snap_integers(orig_cand)
+        if original.verify_feasibility(orig_cand, config):
+            sol = orig_cand
+        else:
+            sol = try_rounding(presolved, original, post_map, res.primal_values, d_lb, d_ub, config)
+    _restore_solver(solver, saved_rows, snap, node_lb, node_ub)
+    return sol
 
 
 def try_feasibility_pump(
@@ -172,7 +273,7 @@ def try_feasibility_pump(
 ) -> np.ndarray | None:
     """Lightweight L1-distance Feasibility Pump at root when no incumbent exists yet."""
     n = presolved.num_vars
-    if n == 0 or n > 600 or x_lp is None:
+    if n == 0 or n > 2000 or x_lp is None:
         return None
 
     zero_obj = np.zeros(n, dtype=np.float64)
