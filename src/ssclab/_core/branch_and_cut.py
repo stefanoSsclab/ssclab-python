@@ -89,6 +89,7 @@ class BranchAndCutSolver:
         self._post_map: PostsolveMap | None = None
         self._conflict_graph: ConflictGraph | None = None
         self._vub_map: dict[int, VubInfo] = {}
+        self._packing_orbitopes: list[list[list[int]]] = []
         self._pseudo_costs: PseudoCostTable | None = None
         self._queue: NodeQueue | None = None
         self._native_tree: NativeBCTree | None = None
@@ -180,6 +181,7 @@ class BranchAndCutSolver:
         self._post_map = pres.postsolve_map
         self._conflict_graph = pres.conflict_graph
         self._vub_map = pres.vub_map or {}
+        self._packing_orbitopes = pres.packing_orbitopes or []
         self._pure_integer_objective = p_model.has_pure_integer_objective()
         self._single_obj_var = -1
         self._single_obj_coeff = 0.0
@@ -287,23 +289,30 @@ class BranchAndCutSolver:
         base_soft = min(120, max(40, p_model.num_rows // 2))
         soft_root_cut_cap = max(20, int(round(base_soft * float(self.config.root_cut_soft_cap_scale))))
         hard_root_cut_cap = min(int(self.config.max_hard_root_cuts), max(soft_root_cut_cap, (p_model.num_rows * 3) // 2))
+        ext_root_cut_cap = (
+            min(1500, max(hard_root_cut_cap, p_model.num_rows * 2))
+            if self.config.enable_dynamic_adaptation
+            else hard_root_cut_cap
+        )
         if self.config.enable_cuts and p_root.basis is not None and p_model.num_rows > 0 and p_model.has_integer_or_binary_vars():
-            root_cut_mgr = CutManager(p_model, self.config, self._conflict_graph, self._vub_map, self.stats)
+            root_cut_mgr = CutManager(p_model, self.config, self._conflict_graph, self._vub_map, self.stats, self._packing_orbitopes)
             prev_obj = p_root.obj_val
             stall_count = 0
             last_round_strong = False
+            last_round_very_strong = False
 
             max_root_rounds = (
-                max(int(self.config.max_cut_rounds_root), 30)
+                max(int(self.config.max_cut_rounds_root), 50)
                 if self.config.enable_dynamic_adaptation
                 else int(self.config.max_cut_rounds_root)
             )
             for _round in range(max_root_rounds):
                 past_profile_rounds = _round >= self.config.max_cut_rounds_root
+                cur_hard_cap = ext_root_cut_cap if last_round_very_strong else hard_root_cut_cap
                 if (
                     p_root.obj_val >= self._global_cutoff - 1e-9
                     or self.stats.lp_solves >= self.config.max_simplexes
-                    or len(root_cuts) >= hard_root_cut_cap
+                    or len(root_cuts) >= cur_hard_cap
                     or (len(root_cuts) >= soft_root_cut_cap and not last_round_strong)
                     or (past_profile_rounds and not last_round_strong)
                 ):
@@ -314,7 +323,7 @@ class BranchAndCutSolver:
                     new_cuts = [c for c in new_cuts if len(c.cols) <= 32]
                 if not new_cuts:
                     break
-                active_cap = hard_root_cut_cap if (len(root_cuts) < soft_root_cut_cap or last_round_strong) else soft_root_cut_cap
+                active_cap = cur_hard_cap if (len(root_cuts) < soft_root_cut_cap or last_round_strong) else soft_root_cut_cap
                 remaining_cap = active_cap - len(root_cuts)
                 if len(new_cuts) > remaining_cap:
                     new_cuts = new_cuts[:remaining_cap]
@@ -367,6 +376,7 @@ class BranchAndCutSolver:
 
                 delta = p_root.obj_val - prev_obj
                 last_round_strong = delta >= 1e-4 * (1.0 + abs(prev_obj))
+                last_round_very_strong = delta >= 1e-3 * (1.0 + abs(prev_obj))
                 if len(root_cuts) >= soft_root_cut_cap and not last_round_strong:
                     break
                 if delta < 1e-6 * (1.0 + abs(prev_obj)):
@@ -433,7 +443,7 @@ class BranchAndCutSolver:
         # Post-incumbent objective-cutoff re-cut + re-dive pass for single-variable objective models
         if self._incumbent_values is not None and self._single_obj_var >= 0 and p_root.obj_val < self._global_cutoff - 1e-9:
             post_cut_mgr = (
-                CutManager(p_model, self.config, self._conflict_graph, self._vub_map, self.stats)
+                CutManager(p_model, self.config, self._conflict_graph, self._vub_map, self.stats, self._packing_orbitopes)
                 if (self.config.enable_cuts and p_model.num_rows > 0 and p_model.has_integer_or_binary_vars())
                 else None
             )
@@ -541,7 +551,11 @@ class BranchAndCutSolver:
             for c in root_cuts:
                 lhs_c = float(np.dot(c.vals, x_final[c.cols])) if len(c.cols) > 0 else 0.0
                 slack_c = c.rhs - lhs_c
-                tol_keep = (0.05 if len(c.cols) <= 12 else 1e-3) * (1.0 + abs(c.rhs))
+                tol_keep = (
+                    1e-4 * (1.0 + abs(c.rhs))
+                    if len(root_cuts) > 250
+                    else (0.05 if len(c.cols) <= 12 else 1e-3) * (1.0 + abs(c.rhs))
+                )
                 if slack_c <= tol_keep:
                     kept.append(c)
             active_root_cuts = kept
@@ -787,7 +801,7 @@ class BranchAndCutSolver:
         solver = DualSimplexSolver(self._tree_model, self.config)
         propagator = self._make_propagator()
         cut_mgr = (
-            CutManager(self._tree_model, self.config, self._conflict_graph, self._vub_map, self.stats)
+            CutManager(self._tree_model, self.config, self._conflict_graph, self._vub_map, self.stats, self._packing_orbitopes)
             if (self.config.enable_cuts and self._tree_model.num_rows > 0 and self._tree_model.has_integer_or_binary_vars())
             else None
         )
@@ -973,7 +987,7 @@ class BranchAndCutSolver:
         solver = DualSimplexSolver(self._tree_model, self.config)
         propagator = self._make_propagator()
         cut_mgr = (
-            CutManager(self._tree_model, self.config, self._conflict_graph, self._vub_map, self.stats)
+            CutManager(self._tree_model, self.config, self._conflict_graph, self._vub_map, self.stats, self._packing_orbitopes)
             if (self.config.enable_cuts and self._tree_model.num_rows > 0 and self._tree_model.has_integer_or_binary_vars())
             else None
         )
@@ -1468,11 +1482,15 @@ class BranchAndCutSolver:
             return True
         if not self.config.enable_cuts or base_m.num_rows == 0:
             return False
-        g_cut_mgr = CutManager(base_m, self.config, self._conflict_graph, self._vub_map, self.stats)
-        for _cr in range(6):
+        g_cut_mgr = CutManager(base_m, self.config, self._conflict_graph, self._vub_map, self.stats, self._packing_orbitopes)
+        g_total_added = 0
+        for _cr in range(24):
+            if g_total_added >= 400:
+                break
             new_cuts = g_cut_mgr.separate(g_solver, res.primal_values, g_lb, g_ub, True)
             if not new_cuts:
                 break
+            g_total_added += len(new_cuts)
             t_lp = time.perf_counter_ns()
             next_res = g_solver.add_cuts_and_reoptimize(new_cuts, self.config.max_lp_iterations)
             dt_ns = time.perf_counter_ns() - t_lp

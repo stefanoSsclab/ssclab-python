@@ -55,11 +55,7 @@ if status == SolutionType.OPTIMAL:
     print("Shadow prices:", dual.shadow_prices)
     print("Reduced costs:", dual.reduced_costs)
     print(
-        lp.get_solution_as_json(
-            SolutionDetail.INCLUDE_META,
-            SolutionDetail.INCLUDE_CONSTRAINT,
-            SolutionDetail.INCLUDE_DUAL_SOLUTION,
-        ).formatted(True)
+        lp.get_solution_as_json().formatted(True)
     )
 ```
 

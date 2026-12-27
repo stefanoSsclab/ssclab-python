@@ -4,7 +4,8 @@ binary coefficient tightening, safe dual fixing, conflict graph, and VUB extract
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import defaultdict
+from dataclasses import dataclass, field
 import math
 import time
 import numpy as np
@@ -170,6 +171,7 @@ class PresolveResult:
     postsolve_map: PostsolveMap | None
     conflict_graph: ConflictGraph | None
     vub_map: dict[int, VubInfo] | None
+    packing_orbitopes: list[list[list[int]]] = field(default_factory=list)
 
 
 def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> PresolveResult:
@@ -1000,6 +1002,62 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
             if not promoted:
                 break
 
+    # 5b. MILP-only Exact GF(2) Parity RREF Fixing (solves linear mod-2 binary equality subsystems)
+    if is_milp:
+        parity_infeas, obj_offset, fixed_count = _apply_exact_gf2_parity_fixing(
+            n,
+            m,
+            obj,
+            lb,
+            ub,
+            var_type,
+            is_semi,
+            protected_var,
+            col_fixed,
+            fixed_val,
+            r_cols,
+            r_vals,
+            r_lhs,
+            r_rhs,
+            row_active,
+            p_tol,
+            obj_offset,
+            fixed_count,
+        )
+        if parity_infeas:
+            stats.presolve_time_nanos += time.perf_counter_ns() - t0
+            return PresolveResult(True, None, None, None, None)
+
+    # 6. MILP-only Exact Symmetry Breaking (duplicate binary cardinality groups + verified block automorphisms)
+    raw_packing_orbitopes: list[list[list[int]]] = []
+    if is_milp:
+        active_r = int(np.sum(row_active))
+        active_v = int(n - np.sum(col_fixed))
+        if 2 <= active_r <= 5000 and 4 <= active_v <= 10000:
+            sym_infeas, obj_offset, fixed_count, raw_packing_orbitopes = _apply_exact_symmetry_breaking(
+                n,
+                m,
+                obj,
+                lb,
+                ub,
+                var_type,
+                is_semi,
+                protected_var,
+                col_fixed,
+                fixed_val,
+                r_cols,
+                r_vals,
+                r_lhs,
+                r_rhs,
+                row_active,
+                p_tol,
+                obj_offset,
+                fixed_count,
+            )
+            if sym_infeas:
+                stats.presolve_time_nanos += time.perf_counter_ns() - t0
+                return PresolveResult(True, None, None, None, None)
+
     # Compact remaining non-fixed variables
     orig_to_presolved = np.full(n, -1, dtype=np.int32)
     presolved_to_orig_list: list[int] = []
@@ -1088,13 +1146,722 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
     conflict_graph = _extract_conflicts(presolved_model, p_tol) if has_binary else ConflictGraph(p_vars)
     vub_map = _extract_vubs(presolved_model) if has_binary else {}
 
+    mapped_orbitopes: list[list[list[int]]] = []
+    if raw_packing_orbitopes:
+        for raw in raw_packing_orbitopes:
+            mapped_orb = [
+                [int(orig_to_presolved[oj]) if 0 <= oj < n else -1 for oj in row]
+                for row in raw
+            ]
+            mapped_orbitopes.append(mapped_orb)
+
     stats.presolve_rows_after = p_rows
     stats.presolve_cols_after = p_vars
     stats.presolve_fixed_vars = fixed_count
     stats.presolve_bound_tightenings = tighten_count
     stats.presolve_time_nanos += time.perf_counter_ns() - t0
 
-    return PresolveResult(False, presolved_model, post_map, conflict_graph, vub_map)
+    return PresolveResult(False, presolved_model, post_map, conflict_graph, vub_map, mapped_orbitopes)
+
+
+def _bnd_key(v: float) -> tuple[int, int]:
+    if v < -1e20:
+        return (0, -1)
+    if v > 1e20:
+        return (2, 1)
+    return (1, int(round(v * 1e9)))
+
+
+def _num_key(v: float) -> int:
+    return int(round(v * 1e9))
+
+
+def _apply_exact_gf2_parity_fixing(
+    n: int,
+    m: int,
+    obj: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    var_type: np.ndarray,
+    is_semi: np.ndarray,
+    protected_var: np.ndarray,
+    col_fixed: np.ndarray,
+    fixed_val: np.ndarray,
+    r_cols: list[np.ndarray],
+    r_vals: list[np.ndarray],
+    r_lhs: np.ndarray,
+    r_rhs: np.ndarray,
+    row_active: np.ndarray,
+    p_tol: float,
+    obj_offset: float,
+    fixed_count: int,
+) -> tuple[bool, float, int]:
+    """Exact GF(2) Full RREF on binary mod-2 equality subsystems + singleton equality cascade."""
+    MAX_EQS = 512
+    MAX_VARS = 512
+
+    var_to_local = np.full(n, -1, dtype=np.int32)
+    local_to_var: list[int] = []
+    eq_rows: list[int] = []
+    eq_rhs_par: list[int] = []
+
+    for i in range(m):
+        if len(eq_rows) >= MAX_EQS:
+            break
+        if not row_active[i]:
+            continue
+        if math.isinf(r_lhs[i]) or math.isinf(r_rhs[i]) or abs(float(r_rhs[i]) - float(r_lhs[i])) > 1e-9:
+            continue
+        b = 0.5 * (float(r_lhs[i]) + float(r_rhs[i]))
+        if abs(b) > 1e12 or abs(b - round(b)) > 1e-9:
+            continue
+        cols = r_cols[i]
+        vals = r_vals[i]
+        rlen = len(cols)
+        if rlen == 0 or rlen > 200:
+            continue
+
+        ok = True
+        odd_cnt = 0
+        new_vars = 0
+        for k in range(rlen):
+            j = int(cols[k])
+            if col_fixed[j]:
+                continue
+            a = float(vals[k])
+            if var_type[j] == VAR_CONTINUOUS or abs(a) > 1e12 or abs(a - round(a)) > 1e-9:
+                ok = False
+                break
+            ai = int(round(a))
+            if ai & 1:
+                if (
+                    var_type[j] != VAR_BINARY
+                    or is_semi[j]
+                    or protected_var[j]
+                    or lb[j] < -1e-9
+                    or ub[j] > 1.0 + 1e-9
+                    or (ub[j] - lb[j]) < 0.5
+                ):
+                    ok = False
+                    break
+                odd_cnt += 1
+                if var_to_local[j] < 0:
+                    new_vars += 1
+        if not ok:
+            continue
+        r_par = int(round(b)) & 1
+        if odd_cnt == 0:
+            if r_par == 1:
+                return True, obj_offset, fixed_count
+            continue
+        if len(local_to_var) + new_vars > MAX_VARS:
+            continue
+        for k in range(rlen):
+            j = int(cols[k])
+            if col_fixed[j]:
+                continue
+            if (int(round(float(vals[k]))) & 1) and var_to_local[j] < 0:
+                var_to_local[j] = len(local_to_var)
+                local_to_var.append(j)
+        eq_rows.append(i)
+        eq_rhs_par.append(r_par)
+
+    eq_cnt = len(eq_rows)
+    n_loc = len(local_to_var)
+    if eq_cnt == 0 or n_loc == 0:
+        return False, obj_offset, fixed_count
+
+    mat: list[int] = [0] * eq_cnt
+    rhs: list[int] = list(eq_rhs_par)
+    for r in range(eq_cnt):
+        i = eq_rows[r]
+        cols = r_cols[i]
+        vals = r_vals[i]
+        mask = 0
+        for k in range(len(cols)):
+            j = int(cols[k])
+            if col_fixed[j]:
+                continue
+            if int(round(float(vals[k]))) & 1:
+                mask ^= 1 << int(var_to_local[j])
+        mat[r] = mask
+
+    # Full GF(2) Reduced Row Echelon Form (forward + backward elimination)
+    piv_row = 0
+    for col in range(n_loc):
+        if piv_row >= eq_cnt:
+            break
+        bit = 1 << col
+        sel = -1
+        for r in range(piv_row, eq_cnt):
+            if mat[r] & bit:
+                sel = r
+                break
+        if sel < 0:
+            continue
+        if sel != piv_row:
+            mat[piv_row], mat[sel] = mat[sel], mat[piv_row]
+            rhs[piv_row], rhs[sel] = rhs[sel], rhs[piv_row]
+        p_row = mat[piv_row]
+        p_rhs = rhs[piv_row]
+        for r in range(eq_cnt):
+            if r != piv_row and (mat[r] & bit):
+                mat[r] ^= p_row
+                rhs[r] ^= p_rhs
+        piv_row += 1
+
+    fixed_any = False
+    for r in range(eq_cnt):
+        mask = mat[r]
+        if mask == 0:
+            if rhs[r] == 1:
+                return True, obj_offset, fixed_count
+        elif (mask & (mask - 1)) == 0:
+            lv = mask.bit_length() - 1
+            j = local_to_var[lv]
+            fv = 1.0 if rhs[r] == 1 else 0.0
+            if not col_fixed[j]:
+                lb[j] = fv
+                ub[j] = fv
+                col_fixed[j] = True
+                fixed_val[j] = fv
+                obj_offset += float(obj[j]) * fv
+                obj[j] = 0.0
+                fixed_count += 1
+                fixed_any = True
+            elif abs(float(fixed_val[j]) - fv) > p_tol:
+                return True, obj_offset, fixed_count
+
+    if not fixed_any:
+        return False, obj_offset, fixed_count
+
+    if not _strip_fixed_vars_from_rows(m, col_fixed, fixed_val, r_cols, r_vals, r_lhs, r_rhs, row_active, p_tol):
+        return True, obj_offset, fixed_count
+
+    # Singleton-equality cascade
+    for _pass in range(4):
+        prog = False
+        for i in range(m):
+            if not row_active[i]:
+                continue
+            cols = r_cols[i]
+            if len(cols) != 1:
+                continue
+            if math.isinf(r_lhs[i]) or math.isinf(r_rhs[i]) or abs(float(r_rhs[i]) - float(r_lhs[i])) > 1e-9:
+                continue
+            j = int(cols[0])
+            a = float(r_vals[i][0])
+            if abs(a) <= 1e-12:
+                continue
+            val = 0.5 * (float(r_lhs[i]) + float(r_rhs[i])) / a
+            if var_type[j] != VAR_CONTINUOUS:
+                rv = round(val)
+                if abs(val - rv) > 1e-6:
+                    return True, obj_offset, fixed_count
+                val = float(rv)
+            if val < float(lb[j]) - p_tol or val > float(ub[j]) + p_tol:
+                return True, obj_offset, fixed_count
+            if (not col_fixed[j]) and (not is_semi[j]) and (not protected_var[j]):
+                lb[j] = val
+                ub[j] = val
+                col_fixed[j] = True
+                fixed_val[j] = val
+                obj_offset += float(obj[j]) * val
+                obj[j] = 0.0
+                fixed_count += 1
+                row_active[i] = False
+                prog = True
+        if not prog:
+            break
+        if not _strip_fixed_vars_from_rows(m, col_fixed, fixed_val, r_cols, r_vals, r_lhs, r_rhs, row_active, p_tol):
+            return True, obj_offset, fixed_count
+
+    return False, obj_offset, fixed_count
+
+
+def _strip_fixed_vars_from_rows(
+    m: int,
+    col_fixed: np.ndarray,
+    fixed_val: np.ndarray,
+    r_cols: list[np.ndarray],
+    r_vals: list[np.ndarray],
+    r_lhs: np.ndarray,
+    r_rhs: np.ndarray,
+    row_active: np.ndarray,
+    p_tol: float,
+) -> bool:
+    for i in range(m):
+        if not row_active[i]:
+            continue
+        cols = r_cols[i]
+        vals = r_vals[i]
+        keep_mask = ~col_fixed[cols]
+        if bool(np.all(keep_mask)):
+            continue
+        fixed_mask = ~keep_mask
+        shift = float(np.dot(vals[fixed_mask], fixed_val[cols[fixed_mask]]))
+        if not math.isinf(r_lhs[i]):
+            r_lhs[i] -= shift
+        if not math.isinf(r_rhs[i]):
+            r_rhs[i] -= shift
+        new_cols = np.ascontiguousarray(cols[keep_mask], dtype=np.int32)
+        new_vals = np.ascontiguousarray(vals[keep_mask], dtype=np.float64)
+        r_cols[i] = new_cols
+        r_vals[i] = new_vals
+        if len(new_cols) == 0:
+            if ((not math.isinf(r_lhs[i])) and r_lhs[i] > p_tol) or (
+                (not math.isinf(r_rhs[i])) and r_rhs[i] < -p_tol
+            ):
+                return False
+            row_active[i] = False
+    return True
+
+
+def _apply_exact_symmetry_breaking(
+    n: int,
+    m: int,
+    obj: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    var_type: np.ndarray,
+    is_semi: np.ndarray,
+    protected_var: np.ndarray,
+    col_fixed: np.ndarray,
+    fixed_val: np.ndarray,
+    r_cols: list[np.ndarray],
+    r_vals: list[np.ndarray],
+    r_lhs: np.ndarray,
+    r_rhs: np.ndarray,
+    row_active: np.ndarray,
+    p_tol: float,
+    obj_offset: float,
+    fixed_count: int,
+) -> tuple[bool, float, int, list[list[list[int]]]]:
+    col_rows: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+    for i in range(m):
+        if not row_active[i]:
+            continue
+        cols = r_cols[i]
+        vals = r_vals[i]
+        for k in range(len(cols)):
+            col_rows[int(cols[k])].append((i, float(vals[k])))
+
+    # 6a. Exact Duplicate Binary Cardinality Row Fixing
+    fixed_any_6a = False
+    for i in range(m):
+        if not row_active[i]:
+            continue
+        if math.isinf(r_lhs[i]) or math.isinf(r_rhs[i]) or abs(float(r_rhs[i]) - float(r_lhs[i])) > 1e-11:
+            continue
+        cols = r_cols[i]
+        vals = r_vals[i]
+        rlen = len(cols)
+        if rlen < 2:
+            continue
+        d_raw = 0.5 * (float(r_lhs[i]) + float(r_rhs[i]))
+        d = int(round(d_raw))
+        if abs(d_raw - d) > 1e-9 or d < 0 or d > rlen:
+            continue
+
+        all_unit_bin = True
+        for k in range(rlen):
+            j = int(cols[k])
+            if (
+                col_fixed[j]
+                or protected_var[j]
+                or is_semi[j]
+                or var_type[j] != VAR_BINARY
+                or lb[j] < -1e-9
+                or ub[j] > 1.0 + 1e-9
+                or (ub[j] - lb[j]) < 0.5
+                or abs(float(vals[k]) - 1.0) > 1e-11
+            ):
+                all_unit_bin = False
+                break
+        if not all_unit_bin:
+            continue
+
+        ref = int(cols[0])
+        ref_inc = col_rows[ref]
+        ref_deg = len(ref_inc)
+        ref_obj = float(obj[ref])
+        all_exact_dup = True
+        for k in range(1, rlen):
+            j = int(cols[k])
+            if abs(float(obj[j]) - ref_obj) > 1e-12 or len(col_rows[j]) != ref_deg:
+                all_exact_dup = False
+                break
+            j_inc = col_rows[j]
+            for t in range(ref_deg):
+                if j_inc[t][0] != ref_inc[t][0] or abs(j_inc[t][1] - ref_inc[t][1]) > 1e-12:
+                    all_exact_dup = False
+                    break
+            if not all_exact_dup:
+                break
+        if not all_exact_dup:
+            continue
+
+        for k in range(rlen):
+            j = int(cols[k])
+            fv = 1.0 if k < d else 0.0
+            lb[j] = fv
+            ub[j] = fv
+            col_fixed[j] = True
+            fixed_val[j] = fv
+            obj_offset += float(obj[j]) * fv
+            obj[j] = 0.0
+            fixed_count += 1
+        row_active[i] = False
+        fixed_any_6a = True
+
+    if fixed_any_6a:
+        if not _strip_fixed_vars_from_rows(m, col_fixed, fixed_val, r_cols, r_vals, r_lhs, r_rhs, row_active, p_tol):
+            return True, obj_offset, fixed_count, []
+        col_rows = [[] for _ in range(n)]
+        for i in range(m):
+            if not row_active[i]:
+                continue
+            cols = r_cols[i]
+            vals = r_vals[i]
+            for k in range(len(cols)):
+                col_rows[int(cols[k])].append((i, float(vals[k])))
+
+    # 6b. Exact Multi-Row Symmetric Block Automorphism Detection & Breaking
+    row_groups: dict[tuple, list[int]] = defaultdict(list)
+    for i in range(m):
+        if not row_active[i]:
+            continue
+        cols = r_cols[i]
+        vals = r_vals[i]
+        rlen = len(cols)
+        if rlen < 2 or rlen > 64:
+            continue
+        entries = tuple(
+            sorted(
+                (
+                    _num_key(float(vals[k])),
+                    int(var_type[int(cols[k])]),
+                    _bnd_key(float(lb[int(cols[k])])),
+                    _bnd_key(float(ub[int(cols[k])])),
+                    _num_key(float(obj[int(cols[k])])),
+                )
+                for k in range(rlen)
+            )
+        )
+        row_groups[(_bnd_key(float(r_lhs[i])), _bnd_key(float(r_rhs[i])), entries)].append(i)
+
+    cand_groups = [gl for gl in row_groups.values() if 2 <= len(gl) <= 200]
+    cand_groups.sort(key=lambda gl: (-len(gl), -len(r_cols[gl[0]]), gl[0]))
+
+    used_vars = np.zeros(n, dtype=np.bool_)
+    block_of_var = np.full(n, -1, dtype=np.int32)
+    packing_orbitopes: list[list[list[int]]] = []
+    fixed_any_6b = False
+
+    def _row_local_sig(r: int, block_vars: set[int]) -> tuple:
+        cols = r_cols[r]
+        vals = r_vals[r]
+        shared_part = tuple(
+            sorted((int(cols[p]), _num_key(float(vals[p]))) for p in range(len(cols)) if int(cols[p]) not in block_vars)
+        )
+        priv_part = tuple(
+            sorted(
+                (_num_key(float(vals[p])), int(var_type[int(cols[p])]), _num_key(float(obj[int(cols[p])])))
+                for p in range(len(cols))
+                if int(cols[p]) in block_vars
+            )
+        )
+        return (_bnd_key(float(r_lhs[r])), _bnd_key(float(r_rhs[r])), shared_part, priv_part)
+
+    def _canonical_row_image(r: int, phi: dict[int, int] | None, b0_vars: set[int] | None) -> tuple:
+        cols = r_cols[r]
+        vals = r_vals[r]
+        if phi is not None and b0_vars is not None:
+            terms = tuple(
+                sorted(
+                    (phi[int(cols[p])] if int(cols[p]) in b0_vars else int(cols[p]), _num_key(float(vals[p])))
+                    for p in range(len(cols))
+                )
+            )
+        else:
+            terms = tuple(sorted((int(cols[p]), _num_key(float(vals[p]))) for p in range(len(cols))))
+        return (_bnd_key(float(r_lhs[r])), _bnd_key(float(r_rhs[r])), terms)
+
+    for rlist in cand_groups:
+        K = len(rlist)
+        if any(not row_active[r] for r in rlist):
+            continue
+        var_cnt: dict[int, int] = defaultdict(int)
+        for r in rlist:
+            for c in r_cols[r]:
+                var_cnt[int(c)] += 1
+
+        blocks_vars: list[set[int]] = [set() for _ in range(K)]
+        blocks_rows: list[set[int]] = [{rlist[bk]} for bk in range(K)]
+        touched_block_vars: list[int] = []
+        ok = True
+        for bk, r in enumerate(rlist):
+            for c in r_cols[r]:
+                ci = int(c)
+                cnt = var_cnt[ci]
+                if cnt == 1:
+                    if used_vars[ci] or col_fixed[ci] or protected_var[ci] or is_semi[ci]:
+                        ok = False
+                        break
+                    block_of_var[ci] = bk
+                    blocks_vars[bk].add(ci)
+                    touched_block_vars.append(ci)
+                elif cnt != K:
+                    ok = False
+                    break
+            if not ok or not blocks_vars[bk]:
+                ok = False
+                break
+
+        coupling_rows: set[int] = set()
+        if ok:
+            changed = True
+            while changed and ok:
+                changed = False
+                touched_rows: set[int] = set()
+                for bk in range(K):
+                    for v in blocks_vars[bk]:
+                        for rr, _ in col_rows[v]:
+                            if row_active[rr] and rr not in blocks_rows[bk] and rr not in coupling_rows:
+                                touched_rows.add(rr)
+                for rr in touched_rows:
+                    hit_blocks: set[int] = set()
+                    for c in r_cols[rr]:
+                        b = int(block_of_var[int(c)])
+                        if b >= 0:
+                            hit_blocks.add(b)
+                    if len(hit_blocks) == K:
+                        coupling_rows.add(rr)
+                    elif len(hit_blocks) == 1:
+                        bk = next(iter(hit_blocks))
+                        blocks_rows[bk].add(rr)
+                        for c in r_cols[rr]:
+                            ci = int(c)
+                            if block_of_var[ci] < 0:
+                                in_other = False
+                                for r2, _ in col_rows[ci]:
+                                    if r2 == rr or not row_active[r2]:
+                                        continue
+                                    for c2 in r_cols[r2]:
+                                        b2 = int(block_of_var[int(c2)])
+                                        if b2 >= 0 and b2 != bk:
+                                            in_other = True
+                                            break
+                                    if in_other:
+                                        break
+                                if not in_other:
+                                    if used_vars[ci] or col_fixed[ci] or protected_var[ci] or is_semi[ci]:
+                                        ok = False
+                                        break
+                                    block_of_var[ci] = bk
+                                    blocks_vars[bk].add(ci)
+                                    touched_block_vars.append(ci)
+                                    changed = True
+                        if not ok:
+                            break
+                    else:
+                        ok = False
+                        break
+
+        if ok:
+            if len({len(s) for s in blocks_vars}) != 1 or len({len(s) for s in blocks_rows}) != 1:
+                ok = False
+
+        row_sig_cache: dict[int, tuple] = {}
+        if ok:
+            b0_rsigs = sorted(_row_local_sig(r, blocks_vars[0]) for r in blocks_rows[0])
+            for r in blocks_rows[0]:
+                row_sig_cache[r] = _row_local_sig(r, blocks_vars[0])
+            for bk in range(1, K):
+                bk_sigs = []
+                for r in blocks_rows[bk]:
+                    rs = _row_local_sig(r, blocks_vars[bk])
+                    row_sig_cache[r] = rs
+                    bk_sigs.append(rs)
+                bk_sigs.sort()
+                if bk_sigs != b0_rsigs:
+                    ok = False
+                    break
+
+        block_var_maps: list[dict[tuple, list[int]]] = []
+        if ok:
+            for bk in range(K):
+                vmap: dict[tuple, list[int]] = defaultdict(list)
+                for v in sorted(blocks_vars[bk]):
+                    coup = tuple(sorted((rr, _num_key(aa)) for rr, aa in col_rows[v] if rr in coupling_rows))
+                    priv = tuple(sorted((row_sig_cache[rr], _num_key(aa)) for rr, aa in col_rows[v] if rr in blocks_rows[bk]))
+                    vsig = (
+                        int(var_type[v]),
+                        _bnd_key(float(lb[v])),
+                        _bnd_key(float(ub[v])),
+                        _num_key(float(obj[v])),
+                        coup,
+                        priv,
+                    )
+                    vmap[vsig].append(v)
+                block_var_maps.append(vmap)
+
+            b0_map = block_var_maps[0]
+            for bk in range(1, K):
+                bm = block_var_maps[bk]
+                if len(bm) != len(b0_map) or any(s not in bm or len(bm[s]) != len(vl) for s, vl in b0_map.items()):
+                    ok = False
+                    break
+
+        if ok:
+            b0_map = block_var_maps[0]
+            for bk in range(1, K):
+                phi: dict[int, int] = {}
+                for s, l0 in b0_map.items():
+                    lk = block_var_maps[bk][s]
+                    for v0, vk in zip(l0, lk):
+                        if (
+                            var_type[v0] != var_type[vk]
+                            or abs(float(obj[v0]) - float(obj[vk])) > 1e-12
+                            or (math.isinf(lb[v0]) != math.isinf(lb[vk]))
+                            or ((not math.isinf(lb[v0])) and abs(float(lb[v0]) - float(lb[vk])) > 1e-12)
+                            or (math.isinf(ub[v0]) != math.isinf(ub[vk]))
+                            or ((not math.isinf(ub[v0])) and abs(float(ub[v0]) - float(ub[vk])) > 1e-12)
+                        ):
+                            ok = False
+                            break
+                        phi[v0] = vk
+                    if not ok:
+                        break
+                if not ok:
+                    break
+                exp_imgs = sorted(_canonical_row_image(r0, phi, blocks_vars[0]) for r0 in blocks_rows[0])
+                act_imgs = sorted(_canonical_row_image(rk, None, None) for rk in blocks_rows[bk])
+                if exp_imgs != act_imgs:
+                    ok = False
+                    break
+
+        if ok:
+            b0_map = block_var_maps[0]
+            bin_mat: list[list[int]] = []
+            for sk in sorted(b0_map.keys()):
+                l0 = b0_map[sk]
+                for pos, v0 in enumerate(l0):
+                    if var_type[v0] == VAR_BINARY and lb[v0] >= -1e-9 and ub[v0] <= 1.0 + 1e-9 and (ub[v0] - lb[v0]) > 0.5:
+                        bin_mat.append([block_var_maps[bk][sk][pos] for bk in range(K)])
+
+            if bin_mat:
+                # Case 1: Cardinality equality row sum_{k=0..K-1} x_{r,k} = d (1 <= d <= K-1)
+                best_card_mi = -1
+                best_card_cr = -1
+                best_card_d = -1
+                best_card_w = -1.0
+                best_card_mid = math.inf
+
+                for mi, row_vars in enumerate(bin_mat):
+                    vset = set(row_vars)
+                    for cr in coupling_rows:
+                        if not row_active[cr] or len(r_cols[cr]) != K:
+                            continue
+                        if math.isinf(r_lhs[cr]) or math.isinf(r_rhs[cr]) or abs(float(r_rhs[cr]) - float(r_lhs[cr])) > 1e-11:
+                            continue
+                        d_raw = 0.5 * (float(r_lhs[cr]) + float(r_rhs[cr]))
+                        d = int(round(d_raw))
+                        if abs(d_raw - d) > 1e-9 or d <= 0 or d >= K:
+                            continue
+                        cc = r_cols[cr]
+                        cv = r_vals[cr]
+                        if all((int(cc[t]) in vset) and abs(float(cv[t]) - 1.0) <= 1e-11 for t in range(K)):
+                            max_w = 0.0
+                            for rr, aa in col_rows[row_vars[0]]:
+                                if rr in blocks_rows[0] and abs(aa) > max_w:
+                                    max_w = abs(aa)
+                            mid_dist = abs(d - 0.5 * K)
+                            if max_w > best_card_w + 1e-9 or (
+                                abs(max_w - best_card_w) <= 1e-9 and mid_dist < best_card_mid
+                            ):
+                                best_card_w = max_w
+                                best_card_mid = mid_dist
+                                best_card_mi = mi
+                                best_card_cr = cr
+                                best_card_d = d
+                            break
+
+                if best_card_mi >= 0:
+                    row_vars = bin_mat[best_card_mi]
+                    for bk in range(K):
+                        j = row_vars[bk]
+                        fv = 1.0 if bk < best_card_d else 0.0
+                        lb[j] = fv
+                        ub[j] = fv
+                        col_fixed[j] = True
+                        fixed_val[j] = fv
+                        obj_offset += float(obj[j]) * fv
+                        obj[j] = 0.0
+                        fixed_count += 1
+                    row_active[best_card_cr] = False
+                    fixed_any_6b = True
+                    for bk in range(K):
+                        for v in blocks_vars[bk]:
+                            used_vars[v] = True
+                else:
+                    # Case 2: Packing/Partitioning Orbitope
+                    packed_rows: list[list[int]] = []
+                    for row_vars in bin_mat:
+                        vset = set(row_vars)
+                        is_packed = False
+                        for cr in coupling_rows:
+                            if not row_active[cr] or math.isinf(r_rhs[cr]) or float(r_rhs[cr]) > 1.0 + 1e-9:
+                                continue
+                            cc = r_cols[cr]
+                            cv = r_vals[cr]
+                            if len(cc) < K:
+                                continue
+                            found_in_row = 0
+                            all_non_neg = True
+                            for t in range(len(cc)):
+                                cj = int(cc[t])
+                                val = float(cv[t])
+                                if lb[cj] < -1e-9 or val < -1e-12:
+                                    all_non_neg = False
+                                    break
+                                if cj in vset:
+                                    if val < 1.0 - 1e-9:
+                                        all_non_neg = False
+                                        break
+                                    found_in_row += 1
+                            if all_non_neg and found_in_row == K:
+                                is_packed = True
+                                break
+                        if is_packed:
+                            packed_rows.append(row_vars)
+
+                    if len(packed_rows) >= 2:
+                        mp = len(packed_rows)
+                        for k in range(1, K):
+                            for r in range(min(k, mp)):
+                                j = packed_rows[r][k]
+                                if not col_fixed[j]:
+                                    lb[j] = 0.0
+                                    ub[j] = 0.0
+                                    col_fixed[j] = True
+                                    fixed_val[j] = 0.0
+                                    obj[j] = 0.0
+                                    fixed_count += 1
+                                    fixed_any_6b = True
+                        packing_orbitopes.append(packed_rows)
+                        for bk in range(K):
+                            for v in blocks_vars[bk]:
+                                used_vars[v] = True
+
+        for v in touched_block_vars:
+            block_of_var[v] = -1
+
+    if fixed_any_6b:
+        if not _strip_fixed_vars_from_rows(m, col_fixed, fixed_val, r_cols, r_vals, r_lhs, r_rhs, row_active, p_tol):
+            return True, obj_offset, fixed_count, []
+
+    return False, obj_offset, fixed_count, packing_orbitopes
 
 
 def _extract_conflicts(model: MipModel, tol: float) -> ConflictGraph:

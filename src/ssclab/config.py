@@ -52,7 +52,7 @@ class SolverConfig:
 
     num_threads: int = 1
     max_simplexes: int = 1_000_000_000
-    max_lp_iterations: int = 10_000_000
+    max_lp_iterations: int = 20_000_000
     just_take_feasible: bool = False
 
     enable_presolve: bool = True

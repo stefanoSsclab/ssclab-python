@@ -104,28 +104,83 @@ def try_diving(
     config: SolverConfig,
     stats: SolverStats,
 ) -> np.ndarray | None:
-    """Fractional diving heuristic with warm-start Dual Simplex."""
+    """Multi-strategy guided diving heuristic (fractional batch diving + lock-guided diving)."""
     n = presolved.num_vars
     if n == 0 or x_root_lp is None:
         return None
+
+    best_sol = _run_single_dive_pass(
+        solver, presolved, original, post_map, x_root_lp, node_lb, node_ub, snap, config, stats, False
+    )
+    best_obj = (
+        original.to_internal_objective(original.evaluate_original_objective(best_sol))
+        if best_sol is not None
+        else math.inf
+    )
+
+    if n <= 2500:
+        lock_sol = _run_single_dive_pass(
+            solver, presolved, original, post_map, x_root_lp, node_lb, node_ub, snap, config, stats, True
+        )
+        if lock_sol is not None:
+            lock_obj = original.to_internal_objective(original.evaluate_original_objective(lock_sol))
+            if lock_obj < best_obj - 1e-9:
+                best_sol = lock_sol
+    return best_sol
+
+
+def _run_single_dive_pass(
+    solver: DualSimplexSolver,
+    presolved: MipModel,
+    original: MipModel,
+    post_map: PostsolveMap,
+    x_root_lp: np.ndarray,
+    node_lb: np.ndarray,
+    node_ub: np.ndarray,
+    snap: BasisSnapshot | None,
+    config: SolverConfig,
+    stats: SolverStats,
+    lock_guided: bool,
+) -> np.ndarray | None:
+    n = presolved.num_vars
     saved_rows = solver.num_rows
     d_lb = node_lb[:n].copy()
     d_ub = node_ub[:n].copy()
     cur_x = x_root_lp[:n].copy()
     cur_snap = snap
 
-    max_depth = min(max(60, int(config.root_diving_max_depth)), n + 5)
+    up_locks, down_locks = presolved.get_locks() if lock_guided else (None, None)
+
+    max_steps = min(max(120, int(config.root_diving_max_depth) * 3), n + 10)
     backtracks = 0
-    max_backtracks = 6
-    for _step in range(max_depth):
+    max_backtracks = 8
+    for _step in range(max_steps):
         best_var = -1
-        min_frac_dist = 1.0
+        best_score = math.inf
+        batch_vars: list[int] = []
         for j in range(n):
             if presolved.var_type[j] == VAR_CONTINUOUS:
                 continue
-            dist = abs(float(cur_x[j]) - float(np.rint(cur_x[j])))
-            if config.int_tol < dist < min_frac_dist:
-                min_frac_dist = dist
+            xj = float(cur_x[j])
+            dist = abs(xj - float(np.rint(xj)))
+            if dist <= config.int_tol:
+                continue
+            if (
+                (not lock_guided)
+                and dist < 0.04
+                and len(batch_vars) < 8
+                and presolved.var_type[j] == VAR_BINARY
+                and (not presolved.is_semicont[j])
+            ):
+                batch_vars.append(j)
+            if lock_guided:
+                ul = int(up_locks[j])
+                dl = int(down_locks[j])
+                score = (ul if ul <= dl else dl) + 0.5 * dist
+            else:
+                score = dist
+            if score < best_score:
+                best_score = score
                 best_var = j
 
         if best_var < 0:
@@ -145,9 +200,28 @@ def try_diving(
                     return orig_x
                 break
 
+        if (not lock_guided) and len(batch_vars) >= 2:
+            saved_b = [(vj, float(d_lb[vj]), float(d_ub[vj])) for vj in batch_vars]
+            for vj in batch_vars:
+                t_val = _clamp(float(np.rint(cur_x[vj])), float(d_lb[vj]), float(d_ub[vj]))
+                d_lb[vj] = t_val
+                d_ub[vj] = t_val
+            b_res = solver.warm_start_solve(cur_snap, d_lb, d_ub, 250, True)
+            stats.simplex_iterations += b_res.iterations
+            if b_res.status == LpStatus.OPTIMAL and b_res.primal_values is not None:
+                cur_x = b_res.primal_values
+                cur_snap = b_res.basis
+                continue
+            for vj, ol, ou in saved_b:
+                d_lb[vj] = ol
+                d_ub[vj] = ou
+
         prev_lb = float(d_lb[best_var])
         prev_ub = float(d_ub[best_var])
-        alt_target = math.nan
+        go_up = False
+        fl = 0.0
+        cl = 0.0
+        has_alt = False
         if presolved.is_semicont[best_var] and cur_x[best_var] < presolved.semi_lower[best_var] - config.primal_tol:
             sl = float(presolved.semi_lower[best_var])
             if cur_x[best_var] < 0.5 * sl:
@@ -158,19 +232,43 @@ def try_diving(
         else:
             fl = math.floor(float(cur_x[best_var]))
             cl = math.ceil(float(cur_x[best_var]))
-            target = _clamp(float(np.rint(cur_x[best_var])), prev_lb, prev_ub)
-            other = cl if abs(target - fl) < 0.5 else fl
-            if other >= prev_lb - 1e-9 and other <= prev_ub + 1e-9 and abs(other - target) > 0.5:
-                alt_target = _clamp(other, prev_lb, prev_ub)
-            d_lb[best_var] = target
-            d_ub[best_var] = target
+            if lock_guided:
+                ul = int(up_locks[best_var])
+                dl = int(down_locks[best_var])
+                if ul < dl:
+                    go_up = True
+                elif dl < ul:
+                    go_up = False
+                else:
+                    go_up = (float(cur_x[best_var]) - fl) >= 0.5
+            else:
+                go_up = (float(cur_x[best_var]) - fl) >= 0.5
+
+            if go_up:
+                if cl <= prev_ub + 1e-9:
+                    d_lb[best_var] = max(prev_lb, cl)
+                    has_alt = fl >= prev_lb - 1e-9
+                else:
+                    d_ub[best_var] = min(prev_ub, fl)
+                    go_up = False
+            else:
+                if fl >= prev_lb - 1e-9:
+                    d_ub[best_var] = min(prev_ub, fl)
+                    has_alt = cl <= prev_ub + 1e-9
+                else:
+                    d_lb[best_var] = max(prev_lb, cl)
+                    go_up = True
 
         res = solver.warm_start_solve(cur_snap, d_lb, d_ub, 250, True)
         stats.simplex_iterations += res.iterations
-        if res.status == LpStatus.INFEASIBLE and not math.isnan(alt_target) and backtracks < max_backtracks:
+        if res.status == LpStatus.INFEASIBLE and has_alt and backtracks < max_backtracks:
             backtracks += 1
-            d_lb[best_var] = alt_target
-            d_ub[best_var] = alt_target
+            d_lb[best_var] = prev_lb
+            d_ub[best_var] = prev_ub
+            if go_up:
+                d_ub[best_var] = min(prev_ub, fl)
+            else:
+                d_lb[best_var] = max(prev_lb, cl)
             res = solver.warm_start_solve(cur_snap, d_lb, d_ub, 250, True)
             stats.simplex_iterations += res.iterations
         if res.status != LpStatus.OPTIMAL or res.primal_values is None:
@@ -260,6 +358,119 @@ def try_partition_rounding(
             sol = orig_cand
         else:
             sol = try_rounding(presolved, original, post_map, res.primal_values, d_lb, d_ub, config)
+
+    # Pass 2: Covering-Aware Partition Rounding (when Pass 1 failed and binary covering rows sum x_j >= d exist)
+    if sol is None:
+        var_to_part = np.full(n, -1, dtype=np.int32)
+        disjoint = True
+        for p_idx, r in enumerate(part_rows):
+            for c in presolved.row_col_idx[r]:
+                ci = int(c)
+                if var_to_part[ci] >= 0:
+                    disjoint = False
+                    break
+                var_to_part[ci] = p_idx
+            if not disjoint:
+                break
+        if disjoint:
+            cover_rows: list[tuple[int, int]] = []
+            for i in range(m):
+                lhs_i = float(presolved.row_lhs[i])
+                rhs_i = float(presolved.row_rhs[i])
+                if math.isinf(lhs_i) or lhs_i < 1.0 - 1e-9 or not math.isinf(rhs_i):
+                    continue
+                cols = presolved.row_col_idx[i]
+                vals = presolved.row_val[i]
+                if len(cols) < 2:
+                    continue
+                if all(
+                    presolved.var_type[int(cols[k])] == VAR_BINARY
+                    and float(vals[k]) >= 1.0 - 1e-9
+                    and var_to_part[int(cols[k])] >= 0
+                    for k in range(len(cols))
+                ):
+                    cover_rows.append((i, int(math.ceil(lhs_i - 1e-9))))
+            if cover_rows:
+                cover_rows.sort(key=lambda item: len(presolved.row_col_idx[item[0]]))
+                c_lb = node_lb[:n].copy()
+                c_ub = node_ub[:n].copy()
+                part_done = np.zeros(len(part_rows), dtype=np.bool_)
+                ok2 = True
+
+                for p_idx, r in enumerate(part_rows):
+                    cols = presolved.row_col_idx[r]
+                    for c in cols:
+                        ci = int(c)
+                        if c_lb[ci] > 0.5:
+                            for c2 in cols:
+                                v = 1.0 if int(c2) == ci else 0.0
+                                c_lb[int(c2)] = v
+                                c_ub[int(c2)] = v
+                            part_done[p_idx] = True
+                            break
+
+                for r_cov, req in cover_rows:
+                    if not ok2:
+                        break
+                    cov_cols = presolved.row_col_idx[r_cov]
+                    have = sum(1 for c in cov_cols if c_lb[int(c)] > 0.5)
+                    while have < req:
+                        best_j = -1
+                        best_v = -1.0
+                        for c in cov_cols:
+                            j = int(c)
+                            p_idx = int(var_to_part[j])
+                            if (not part_done[p_idx]) and c_ub[j] > 0.5 and float(x_lp[j]) > best_v:
+                                best_v = float(x_lp[j])
+                                best_j = j
+                        if best_j < 0:
+                            ok2 = False
+                            break
+                        p_idx = int(var_to_part[best_j])
+                        for c2 in presolved.row_col_idx[part_rows[p_idx]]:
+                            v = 1.0 if int(c2) == best_j else 0.0
+                            c_lb[int(c2)] = v
+                            c_ub[int(c2)] = v
+                        part_done[p_idx] = True
+                        have += 1
+
+                for p_idx, r in enumerate(part_rows):
+                    if not ok2:
+                        break
+                    if part_done[p_idx]:
+                        continue
+                    cols = presolved.row_col_idx[r]
+                    best_col = -1
+                    best_val = -1.0
+                    for c in cols:
+                        j = int(c)
+                        if c_ub[j] > 0.5 and float(x_lp[j]) > best_val:
+                            best_val = float(x_lp[j])
+                            best_col = j
+                    if best_col < 0:
+                        ok2 = False
+                        break
+                    for c in cols:
+                        v = 1.0 if int(c) == best_col else 0.0
+                        c_lb[int(c)] = v
+                        c_ub[int(c)] = v
+                    part_done[p_idx] = True
+
+                if ok2:
+                    res2 = solver.warm_start_solve(snap, c_lb, c_ub, 500, False)
+                    stats.simplex_iterations += res2.iterations
+                    if res2.status != LpStatus.OPTIMAL and solver.num_rows > presolved.num_rows:
+                        clean_solver = DualSimplexSolver(presolved, config)
+                        res2 = clean_solver.warm_start_solve(None, c_lb, c_ub, 500, False)
+                        stats.simplex_iterations += res2.iterations
+                    if res2.status == LpStatus.OPTIMAL and res2.primal_values is not None:
+                        orig_cand = post_map.unmap_solution(res2.primal_values)
+                        original.snap_integers(orig_cand)
+                        if original.verify_feasibility(orig_cand, config):
+                            sol = orig_cand
+                        else:
+                            sol = try_rounding(presolved, original, post_map, res2.primal_values, c_lb, c_ub, config)
+
     _restore_solver(solver, saved_rows, snap, node_lb, node_ub)
     return sol
 
@@ -302,7 +513,10 @@ def try_feasibility_pump(
     prev_rounded = np.full(n, math.nan, dtype=np.float64)
     rng = random.Random(42)
 
-    for _it in range(10):
+    obj_norm = float(np.linalg.norm(presolved.obj))
+    alpha = 0.5 if obj_norm > 1e-9 else 0.0
+
+    for _it in range(20):
         for j in range(n):
             if presolved.var_type[j] != VAR_CONTINUOUS:
                 x_rounded[j] = _clamp(float(np.rint(x_cur[j])), float(presolved.lb[j]), float(presolved.ub[j]))
@@ -324,24 +538,32 @@ def try_feasibility_pump(
             for j in range(n):
                 if presolved.var_type[j] == VAR_BINARY and rng.random() < 0.25:
                     x_rounded[j] = 1.0 - x_rounded[j]
+                elif presolved.var_type[j] == VAR_INTEGER and rng.random() < 0.20:
+                    delta = 1.0 if rng.random() < 0.5 else -1.0
+                    x_rounded[j] = _clamp(float(x_rounded[j]) + delta, float(presolved.lb[j]), float(presolved.ub[j]))
         prev_rounded[:] = x_rounded
 
+        one_minus_alpha = 1.0 - alpha
         for j in range(n):
             vt = int(presolved.var_type[j])
+            l1 = 0.0
             if vt == VAR_BINARY:
-                pump_model.obj[j] = 1.0 if x_rounded[j] < 0.5 else -1.0
+                l1 = 1.0 if x_rounded[j] < 0.5 else -1.0
             elif vt == VAR_INTEGER:
                 if x_rounded[j] <= presolved.lb[j] + 0.5:
-                    pump_model.obj[j] = 1.0
+                    l1 = 1.0
                 elif x_rounded[j] >= presolved.ub[j] - 0.5:
-                    pump_model.obj[j] = -1.0
+                    l1 = -1.0
                 else:
-                    pump_model.obj[j] = 0.0
-            else:
-                pump_model.obj[j] = 0.0
+                    l1 = 1.0 if x_cur[j] >= x_rounded[j] else -1.0
+            o_term = (alpha * float(presolved.obj[j]) / obj_norm) if alpha > 1e-6 else 0.0
+            pump_model.obj[j] = one_minus_alpha * l1 + o_term
+        alpha *= 0.78
+        if alpha < 0.02:
+            alpha = 0.0
 
         pump_step = DualSimplexSolver(pump_model, config)
-        res = pump_step.solve_initial(300)
+        res = pump_step.solve_initial(500)
         if res.status != LpStatus.OPTIMAL or res.primal_values is None:
             break
         x_cur = res.primal_values

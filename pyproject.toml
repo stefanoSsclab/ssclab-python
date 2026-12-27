@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ssc-lp"
-version = "2.1.1"
+version = "2.1.2"
 description = "Python + Cython port of the SSC LP/MILP optimization library"
 readme = "README.md"
 license = "Apache-2.0"
