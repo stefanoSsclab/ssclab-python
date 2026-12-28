@@ -10,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <vector>
@@ -362,12 +363,16 @@ public:
     }
 
     void clear_on_abort() {
+        std::vector<NativeSearchNode*> deferred;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             stop_requested.store(true, std::memory_order_release);
-            clear_all_unlocked();
+            collect_clear_unlocked(deferred);
+            bb_heap_.shrink_to_fit();
+            be_heap_.shrink_to_fit();
         }
         cv_.notify_all();
+        for (NativeSearchNode* n : deferred) release_node(n);
     }
 
     void mark_worker_finished() {
@@ -384,20 +389,26 @@ public:
 
     // Returns owned reference (caller must call release_node when done) or nullptr when finished
     NativeSearchNode* pop_or_wait() {
-        std::unique_lock<std::mutex> lk(mtx_);
-        while (!stop_requested.load(std::memory_order_relaxed)) {
-            NativeSearchNode* node = poll_valid_locked();
-            if (node != nullptr) {
-                active_workers_++;
-                return node;
+        std::vector<NativeSearchNode*> deferred;
+        NativeSearchNode* result = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            while (!stop_requested.load(std::memory_order_relaxed)) {
+                NativeSearchNode* node = poll_valid_locked(deferred);
+                if (node != nullptr) {
+                    active_workers_++;
+                    result = node;
+                    break;
+                }
+                if (active_workers_ == 0) {
+                    cv_.notify_all();
+                    break;
+                }
+                cv_.wait(lk);
             }
-            if (active_workers_ == 0) {
-                cv_.notify_all();
-                return nullptr;
-            }
-            cv_.wait(lk);
         }
-        return nullptr;
+        for (NativeSearchNode* n : deferred) release_node(n);
+        return result;
     }
 
 private:
@@ -423,12 +434,22 @@ private:
         approx_live_nodes.store(0, std::memory_order_relaxed);
     }
 
+    void collect_clear_unlocked(std::vector<NativeSearchNode*>& deferred) {
+        deferred.reserve(deferred.size() + bb_heap_.size() + be_heap_.size());
+        deferred.insert(deferred.end(), bb_heap_.begin(), bb_heap_.end());
+        deferred.insert(deferred.end(), be_heap_.begin(), be_heap_.end());
+        bb_heap_.clear();
+        be_heap_.clear();
+        live_nodes_ = 0;
+        approx_live_nodes.store(0, std::memory_order_relaxed);
+    }
+
     template <typename Cmp>
-    void sweep_heap_locked(std::vector<NativeSearchNode*>& h, Cmp cmp) {
+    void sweep_heap_locked(std::vector<NativeSearchNode*>& h, Cmp cmp, std::vector<NativeSearchNode*>& deferred) {
         size_t w = 0;
         for (size_t i = 0; i < h.size(); ++i) {
             if (h[i]->removed) {
-                release_node(h[i]);
+                deferred.push_back(h[i]);
             } else {
                 h[w++] = h[i];
             }
@@ -451,7 +472,7 @@ private:
         return std::numeric_limits<double>::infinity();
     }
 
-    NativeSearchNode* poll_valid_locked() {
+    NativeSearchNode* poll_valid_locked(std::vector<NativeSearchNode*>& deferred) {
         bool has_inc = has_incumbent.load(std::memory_order_relaxed);
         double cutoff = global_cutoff.load(std::memory_order_relaxed);
         bool use_est = false;
@@ -471,7 +492,7 @@ private:
                 : 1.0;
             int64_t pops_since_inc = pop_counter_ - last_incumbent_pop_;
             int period = base_estimate_period_;
-            if (rel_gap < 0.02 && pops_since_inc < 200) {
+            if (rel_gap < 0.02) {
                 period = std::min(16, std::max(2, base_estimate_period_ * 2));
             } else if ((rel_gap > 0.15 && pops_since_inc > 400) || pops_since_inc > 1000) {
                 period = std::max(2, std::min(base_estimate_period_, std::max(3, (base_estimate_period_ * 2) / 3)));
@@ -485,25 +506,25 @@ private:
                 NativeSearchNode* nd = be_heap_.back();
                 be_heap_.pop_back();
                 if (nd->removed) {
-                    release_node(nd);
+                    deferred.push_back(nd);
                     continue;
                 }
                 nd->removed = true;
                 live_nodes_--;
                 approx_live_nodes.store(live_nodes_, std::memory_order_relaxed);
                 if (nd->parent_bound >= cutoff - 1e-9) {
-                    release_node(nd);
+                    deferred.push_back(nd);
                     continue;
                 }
                 pop_counter_++;
                 while (!bb_heap_.empty() && bb_heap_.front()->removed) {
                     std::pop_heap(bb_heap_.begin(), bb_heap_.end(), BestBoundGreater{});
-                    release_node(bb_heap_.back());
+                    deferred.push_back(bb_heap_.back());
                     bb_heap_.pop_back();
                 }
                 size_t thresh = static_cast<size_t>(2 * std::max(1024, live_nodes_));
-                if (bb_heap_.size() > thresh) sweep_heap_locked(bb_heap_, BestBoundGreater{});
-                if (be_heap_.size() > thresh) sweep_heap_locked(be_heap_, BestEstimateGreater{});
+                if (bb_heap_.size() > thresh) sweep_heap_locked(bb_heap_, BestBoundGreater{}, deferred);
+                if (be_heap_.size() > thresh) sweep_heap_locked(be_heap_, BestEstimateGreater{}, deferred);
                 return nd; // transfers heap ref to caller
             }
         } else {
@@ -512,30 +533,32 @@ private:
                 NativeSearchNode* nd = bb_heap_.back();
                 bb_heap_.pop_back();
                 if (nd->removed) {
-                    release_node(nd);
+                    deferred.push_back(nd);
                     continue;
                 }
                 nd->removed = true;
                 live_nodes_--;
                 approx_live_nodes.store(live_nodes_, std::memory_order_relaxed);
                 if (nd->parent_bound >= cutoff - 1e-9) {
-                    release_node(nd);
-                    continue;
+                    deferred.push_back(nd);
+                    // bb_heap_ is ascending in parent_bound: all remaining open nodes are also cut off
+                    collect_clear_unlocked(deferred);
+                    return nullptr;
                 }
                 pop_counter_++;
                 while (!be_heap_.empty() && be_heap_.front()->removed) {
                     std::pop_heap(be_heap_.begin(), be_heap_.end(), BestEstimateGreater{});
-                    release_node(be_heap_.back());
+                    deferred.push_back(be_heap_.back());
                     be_heap_.pop_back();
                 }
                 size_t thresh = static_cast<size_t>(2 * std::max(1024, live_nodes_));
-                if (be_heap_.size() > thresh) sweep_heap_locked(be_heap_, BestEstimateGreater{});
-                if (bb_heap_.size() > thresh) sweep_heap_locked(bb_heap_, BestBoundGreater{});
+                if (be_heap_.size() > thresh) sweep_heap_locked(be_heap_, BestEstimateGreater{}, deferred);
+                if (bb_heap_.size() > thresh) sweep_heap_locked(bb_heap_, BestBoundGreater{}, deferred);
                 return nd;
             }
         }
 
-        clear_all_unlocked();
+        collect_clear_unlocked(deferred);
         return nullptr;
     }
 };
@@ -552,24 +575,32 @@ struct PcUpdate {
 class NativePseudoCostTable {
 public:
     int num_vars;
-    std::vector<double> down_sum;
-    std::vector<double> up_sum;
-    std::vector<int> down_count;
-    std::vector<int> up_count;
-    std::vector<int> sb_probes;
-    double global_down_sum{0.0};
-    double global_up_sum{0.0};
-    int global_down_count{0};
-    int global_up_count{0};
+    std::unique_ptr<std::atomic<double>[]> down_sum;
+    std::unique_ptr<std::atomic<double>[]> up_sum;
+    std::unique_ptr<std::atomic<int>[]> down_count;
+    std::unique_ptr<std::atomic<int>[]> up_count;
+    std::unique_ptr<std::atomic<int>[]> sb_probes;
+    std::atomic<double> global_down_sum{0.0};
+    std::atomic<double> global_up_sum{0.0};
+    std::atomic<int> global_down_count{0};
+    std::atomic<int> global_up_count{0};
     mutable std::mutex mtx;
 
     explicit NativePseudoCostTable(int n)
-        : num_vars(n),
-          down_sum(static_cast<size_t>(std::max(0, n)), 0.0),
-          up_sum(static_cast<size_t>(std::max(0, n)), 0.0),
-          down_count(static_cast<size_t>(std::max(0, n)), 0),
-          up_count(static_cast<size_t>(std::max(0, n)), 0),
-          sb_probes(static_cast<size_t>(std::max(0, n)), 0) {}
+        : num_vars(std::max(0, n)),
+          down_sum(num_vars > 0 ? new std::atomic<double>[static_cast<size_t>(num_vars)] : nullptr),
+          up_sum(num_vars > 0 ? new std::atomic<double>[static_cast<size_t>(num_vars)] : nullptr),
+          down_count(num_vars > 0 ? new std::atomic<int>[static_cast<size_t>(num_vars)] : nullptr),
+          up_count(num_vars > 0 ? new std::atomic<int>[static_cast<size_t>(num_vars)] : nullptr),
+          sb_probes(num_vars > 0 ? new std::atomic<int>[static_cast<size_t>(num_vars)] : nullptr) {
+        for (int j = 0; j < num_vars; ++j) {
+            down_sum[j].store(0.0, std::memory_order_relaxed);
+            up_sum[j].store(0.0, std::memory_order_relaxed);
+            down_count[j].store(0, std::memory_order_relaxed);
+            up_count[j].store(0, std::memory_order_relaxed);
+            sb_probes[j].store(0, std::memory_order_relaxed);
+        }
+    }
 
     void init_from(
         const double* ds, const double* us,
@@ -577,29 +608,31 @@ public:
         double gds, double gus, int gdc, int guc
     ) {
         std::lock_guard<std::mutex> lk(mtx);
-        if (num_vars > 0) {
-            std::memcpy(down_sum.data(), ds, static_cast<size_t>(num_vars) * sizeof(double));
-            std::memcpy(up_sum.data(), us, static_cast<size_t>(num_vars) * sizeof(double));
-            std::memcpy(down_count.data(), dc, static_cast<size_t>(num_vars) * sizeof(int));
-            std::memcpy(up_count.data(), uc, static_cast<size_t>(num_vars) * sizeof(int));
-            std::fill(sb_probes.begin(), sb_probes.end(), 0);
+        for (int j = 0; j < num_vars; ++j) {
+            down_sum[j].store(ds[j], std::memory_order_relaxed);
+            up_sum[j].store(us[j], std::memory_order_relaxed);
+            down_count[j].store(dc[j], std::memory_order_release);
+            up_count[j].store(uc[j], std::memory_order_release);
+            sb_probes[j].store(0, std::memory_order_relaxed);
         }
-        global_down_sum = gds;
-        global_up_sum = gus;
-        global_down_count = gdc;
-        global_up_count = guc;
+        global_down_sum.store(gds, std::memory_order_relaxed);
+        global_up_sum.store(gus, std::memory_order_relaxed);
+        global_down_count.store(gdc, std::memory_order_release);
+        global_up_count.store(guc, std::memory_order_release);
     }
 
     inline bool is_var_reliable_fast(int var_idx, int rel_thresh) const noexcept {
         if (var_idx < 0 || var_idx >= num_vars) return true;
-        return (down_count[var_idx] >= rel_thresh && up_count[var_idx] >= rel_thresh)
-            || (sb_probes[var_idx] >= 2 * rel_thresh);
+        return (down_count[var_idx].load(std::memory_order_relaxed) >= rel_thresh
+                && up_count[var_idx].load(std::memory_order_relaxed) >= rel_thresh)
+            || (sb_probes[var_idx].load(std::memory_order_relaxed) >= 2 * rel_thresh);
     }
 
     void record_sb_attempt(int var_idx) noexcept {
         if (var_idx < 0 || var_idx >= num_vars) return;
         std::lock_guard<std::mutex> lk(mtx);
-        sb_probes[var_idx] += 1;
+        int cur = sb_probes[var_idx].load(std::memory_order_relaxed);
+        sb_probes[var_idx].store(cur + 1, std::memory_order_relaxed);
     }
 
     void record(int var_idx, bool is_up, double frac, double degradation) noexcept {
@@ -608,40 +641,48 @@ public:
         double unit = deg / frac;
         std::lock_guard<std::mutex> lk(mtx);
         if (is_up) {
-            up_sum[var_idx] += unit;
-            up_count[var_idx] += 1;
-            global_up_sum += unit;
-            global_up_count += 1;
+            up_sum[var_idx].store(up_sum[var_idx].load(std::memory_order_relaxed) + unit, std::memory_order_relaxed);
+            up_count[var_idx].store(up_count[var_idx].load(std::memory_order_relaxed) + 1, std::memory_order_release);
+            global_up_sum.store(global_up_sum.load(std::memory_order_relaxed) + unit, std::memory_order_relaxed);
+            global_up_count.store(global_up_count.load(std::memory_order_relaxed) + 1, std::memory_order_release);
         } else {
-            down_sum[var_idx] += unit;
-            down_count[var_idx] += 1;
-            global_down_sum += unit;
-            global_down_count += 1;
+            down_sum[var_idx].store(down_sum[var_idx].load(std::memory_order_relaxed) + unit, std::memory_order_relaxed);
+            down_count[var_idx].store(down_count[var_idx].load(std::memory_order_relaxed) + 1, std::memory_order_release);
+            global_down_sum.store(global_down_sum.load(std::memory_order_relaxed) + unit, std::memory_order_relaxed);
+            global_down_count.store(global_down_count.load(std::memory_order_relaxed) + 1, std::memory_order_release);
         }
     }
 
     void record_batch(const PcUpdate* items, int count) noexcept {
         if (count <= 0) return;
         std::lock_guard<std::mutex> lk(mtx);
+        double gds = global_down_sum.load(std::memory_order_relaxed);
+        double gus = global_up_sum.load(std::memory_order_relaxed);
+        int gdc = global_down_count.load(std::memory_order_relaxed);
+        int guc = global_up_count.load(std::memory_order_relaxed);
         for (int i = 0; i < count; ++i) {
             int j = items[i].var_idx;
             if (j < 0 || j >= num_vars) continue;
             double unit = items[i].unit;
             if (items[i].is_up) {
-                up_sum[j] += unit;
-                up_count[j] += 1;
-                global_up_sum += unit;
-                global_up_count += 1;
+                up_sum[j].store(up_sum[j].load(std::memory_order_relaxed) + unit, std::memory_order_relaxed);
+                up_count[j].store(up_count[j].load(std::memory_order_relaxed) + 1, std::memory_order_release);
+                gus += unit;
+                guc += 1;
             } else {
-                down_sum[j] += unit;
-                down_count[j] += 1;
-                global_down_sum += unit;
-                global_down_count += 1;
+                down_sum[j].store(down_sum[j].load(std::memory_order_relaxed) + unit, std::memory_order_relaxed);
+                down_count[j].store(down_count[j].load(std::memory_order_relaxed) + 1, std::memory_order_release);
+                gds += unit;
+                gdc += 1;
             }
         }
+        global_down_sum.store(gds, std::memory_order_relaxed);
+        global_up_sum.store(gus, std::memory_order_relaxed);
+        global_down_count.store(gdc, std::memory_order_release);
+        global_up_count.store(guc, std::memory_order_release);
     }
 
-    // Zero-alloc single-pass candidate scan (plus optional pass 2 if strong branching needed)
+    // Zero-alloc single-pass candidate scan (race-free atomic acquire/release snapshot)
     int select_candidates(
         const double* x_lp,
         const double* node_lb,
@@ -661,16 +702,10 @@ public:
         double* udeg_by_var,
         uint8_t* rel_by_var
     ) const noexcept {
-        // Lock-free relaxed snapshot of global averages & arrays (same safe pattern as arrays_view)
-        int gdc = global_down_count;
-        int guc = global_up_count;
-        double g_d_avg = (gdc > 0) ? (global_down_sum / gdc) : -1.0;
-        double g_u_avg = (guc > 0) ? (global_up_sum / guc) : -1.0;
-        const double* ds_ptr = down_sum.data();
-        const double* us_ptr = up_sum.data();
-        const int* dc_ptr = down_count.data();
-        const int* uc_ptr = up_count.data();
-        const int* sbp_ptr = sb_probes.data();
+        int gdc = global_down_count.load(std::memory_order_acquire);
+        int guc = global_up_count.load(std::memory_order_acquire);
+        double g_d_avg = (gdc > 0) ? (global_down_sum.load(std::memory_order_relaxed) / gdc) : -1.0;
+        double g_u_avg = (guc > 0) ? (global_up_sum.load(std::memory_order_relaxed) / guc) : -1.0;
         const int sb_cap = 2 * rel_thresh;
 
         int count = 0;
@@ -692,11 +727,11 @@ public:
             if (frac > int_tol && frac < 1.0 - int_tol) {
                 double frac_up = 1.0 - frac;
                 double abs_cj = std::fabs(obj[j]);
-                int dc = dc_ptr[j];
-                int uc = uc_ptr[j];
+                int dc = down_count[j].load(std::memory_order_acquire);
+                int uc = up_count[j].load(std::memory_order_acquire);
                 double avg_d, avg_d_est, avg_u, avg_u_est;
                 if (dc > 0) {
-                    avg_d = ds_ptr[j] / dc;
+                    avg_d = down_sum[j].load(std::memory_order_relaxed) / dc;
                     avg_d_est = avg_d;
                 } else if (g_d_avg >= 0.0) {
                     avg_d = g_d_avg;
@@ -706,7 +741,7 @@ public:
                     avg_d_est = 1e-3;
                 }
                 if (uc > 0) {
-                    avg_u = us_ptr[j] / uc;
+                    avg_u = up_sum[j].load(std::memory_order_relaxed) / uc;
                     avg_u_est = avg_u;
                 } else if (g_u_avg >= 0.0) {
                     avg_u = g_u_avg;
@@ -719,7 +754,8 @@ public:
                 double est_u = avg_u * frac_up;
                 double s = std::max(est_d, 1e-6) * std::max(est_u, 1e-6);
                 if (std::isnan(s)) s = 0.0;
-                bool rel = (dc >= rel_thresh && uc >= rel_thresh) || (sbp_ptr[j] >= sb_cap);
+                bool rel = (dc >= rel_thresh && uc >= rel_thresh)
+                    || (sb_probes[j].load(std::memory_order_relaxed) >= sb_cap);
                 if (!rel) any_unrel = true;
 
                 double ddeg = avg_d_est * frac;
@@ -798,14 +834,20 @@ struct NativeSharedStats {
     bool try_claim_rins(int64_t explored) noexcept {
         int64_t target = next_rins_node.load(std::memory_order_relaxed);
         if (explored < target) return false;
+        bool expected = false;
+        if (!rins_running.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return false;
+        }
+        target = next_rins_node.load(std::memory_order_relaxed);
+        if (explored < target) {
+            rins_running.store(false, std::memory_order_release);
+            return false;
+        }
         int64_t max_safe = std::numeric_limits<int64_t>::max() / rins_backoff;
         int64_t scaled = (target > max_safe) ? std::numeric_limits<int64_t>::max() : (target * rins_backoff);
         int64_t next_t = std::max(explored + 250, scaled);
-        if (!next_rins_node.compare_exchange_strong(target, next_t, std::memory_order_acq_rel)) {
-            return false;
-        }
-        bool expected = false;
-        return rins_running.compare_exchange_strong(expected, true, std::memory_order_acq_rel);
+        next_rins_node.compare_exchange_strong(target, next_t, std::memory_order_acq_rel);
+        return true;
     }
 
     void release_rins() noexcept {

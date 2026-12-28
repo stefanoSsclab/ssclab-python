@@ -8,7 +8,7 @@ import heapq
 from libc.math cimport fabs, floor, isinf, rint, sqrt, INFINITY
 from libc.stdint cimport int64_t, uint64_t
 from libc.stdlib cimport calloc, free, malloc
-from libc.string cimport memcpy, memset
+from libc.string cimport memset
 import time
 import numpy as np
 
@@ -111,7 +111,6 @@ cdef class CutManager:
     cdef object model
     cdef object config
     cdef object conflict_graph
-    cdef object vub_map
     cdef object stats
     cdef list lot_sizing_chains
     cdef list packing_orbitopes
@@ -119,6 +118,11 @@ cdef class CutManager:
     cdef int num_vars
     cdef int num_rows
     cdef int alpha_cap
+    cdef bint has_vubs
+    cdef double obj_norm
+    cdef int* vub_bin
+    cdef double* vub_coeff
+    cdef double* vub_const
     cdef double* alpha_buf
     cdef double* dense_cut
     cdef int* nz_idx
@@ -126,7 +130,7 @@ cdef class CutManager:
     cdef unsigned char* is_int_row
 
     def __cinit__(self, model, config, conflict_graph, vub_map, stats, packing_orbitopes=None):
-        cdef int i, k, rlen
+        cdef int i, k, rlen, vcol
         cdef const int[::1] rcols
         cdef const double[::1] rvals
         cdef const signed char[::1] vtype
@@ -137,7 +141,6 @@ cdef class CutManager:
         self.model = model
         self.config = config
         self.conflict_graph = conflict_graph
-        self.vub_map = vub_map
         self.stats = stats
         self.lot_sizing_chains = []
         self.packing_orbitopes = list(packing_orbitopes) if packing_orbitopes else []
@@ -145,20 +148,40 @@ cdef class CutManager:
         self.num_vars = <int>model.num_vars
         self.num_rows = <int>model.num_rows
         self.alpha_cap = self.num_vars + self.num_rows + 2048
+        self.has_vubs = False
+        self.obj_norm = float(np.linalg.norm(model.obj)) if self.num_vars > 0 else 0.0
 
+        cdef int v_alloc = self.num_vars if self.num_vars > 0 else 1
+        self.vub_bin = <int*>malloc(v_alloc * sizeof(int))
+        self.vub_coeff = <double*>calloc(v_alloc, sizeof(double))
+        self.vub_const = <double*>calloc(v_alloc, sizeof(double))
         self.alpha_buf = <double*>calloc(self.alpha_cap, sizeof(double))
-        self.dense_cut = <double*>calloc(self.num_vars if self.num_vars > 0 else 1, sizeof(double))
-        self.nz_idx = <int*>malloc((self.num_vars if self.num_vars > 0 else 1) * sizeof(int))
-        self.in_nz = <unsigned char*>calloc(self.num_vars if self.num_vars > 0 else 1, sizeof(unsigned char))
+        self.dense_cut = <double*>calloc(v_alloc, sizeof(double))
+        self.nz_idx = <int*>malloc(v_alloc * sizeof(int))
+        self.in_nz = <unsigned char*>calloc(v_alloc, sizeof(unsigned char))
         self.is_int_row = <unsigned char*>calloc(self.num_rows if self.num_rows > 0 else 1, sizeof(unsigned char))
         if (
-            self.alpha_buf == NULL
+            self.vub_bin == NULL
+            or self.vub_coeff == NULL
+            or self.vub_const == NULL
+            or self.alpha_buf == NULL
             or self.dense_cut == NULL
             or self.nz_idx == NULL
             or self.in_nz == NULL
             or self.is_int_row == NULL
         ):
             raise MemoryError("Failed to allocate CutManager buffers")
+
+        for i in range(v_alloc):
+            self.vub_bin[i] = -1
+        if vub_map:
+            for col_k, vub_obj in vub_map.items():
+                vcol = <int>col_k
+                if 0 <= vcol < self.num_vars and vub_obj is not None:
+                    self.vub_bin[vcol] = <int>vub_obj.bin_var
+                    self.vub_coeff[vcol] = <double>vub_obj.coeff
+                    self.vub_const[vcol] = <double>vub_obj.constant
+                    self.has_vubs = True
 
         if self.num_rows > 0 and self.num_vars > 0:
             vtype = model.var_type
@@ -182,10 +205,13 @@ cdef class CutManager:
                                 all_int = False
                                 break
                 self.is_int_row[i] = 1 if all_int else 0
-            if self.vub_map:
+            if self.has_vubs:
                 self.lot_sizing_chains = self._detect_lot_sizing_chains()
 
     def __dealloc__(self):
+        if self.vub_bin != NULL: free(self.vub_bin)
+        if self.vub_coeff != NULL: free(self.vub_coeff)
+        if self.vub_const != NULL: free(self.vub_const)
         if self.alpha_buf != NULL: free(self.alpha_buf)
         if self.dense_cut != NULL: free(self.dense_cut)
         if self.nz_idx != NULL: free(self.nz_idx)
@@ -269,7 +295,7 @@ cdef class CutManager:
                 self._generate_odd_cycle_cuts(&x_arr[0], &lb_arr[0], &ub_arr[0], min_efficacy, candidates)
             if self.packing_orbitopes:
                 self._generate_orbitope_cuts(&x_arr[0], min_efficacy, candidates)
-            if self.vub_map:
+            if self.has_vubs:
                 self._generate_flow_cover_cuts(&x_arr[0], &lb_arr[0], &ub_arr[0], min_efficacy, candidates)
                 if self.lot_sizing_chains:
                     self._generate_lot_sizing_cuts(&x_arr[0], &lb_arr[0], &ub_arr[0], min_efficacy, is_root, candidates)
@@ -319,6 +345,9 @@ cdef class CutManager:
             free(self.alpha_buf)
             self.alpha_cap = total_cols + 512
             self.alpha_buf = <double*>calloc(self.alpha_cap, sizeof(double))
+            if self.alpha_buf == NULL:
+                self.alpha_cap = 0
+                raise MemoryError("Failed to grow CutManager alpha_buf")
 
         # Pass 0: standard fractionality [0.02, 0.98]; Pass 1: small-frac [5e-4, 0.02) U (0.98, 1-5e-4]
         for g_pass in range(2):
@@ -436,7 +465,7 @@ cdef class CutManager:
         list out,
     ):
         cdef int i, rlen
-        cdef bint has_vubs = bool(self.vub_map)
+        cdef bint has_vubs = self.has_vubs
         cdef const double[::1] rlhs = self.model.row_lhs
         cdef const double[::1] rrhs = self.model.row_rhs
         cdef const int[::1] rcols
@@ -623,7 +652,7 @@ cdef class CutManager:
                                         agg_cols, agg_vals, c, 1.0, agg_rhs,
                                         x_lp, node_lb, node_ub, min_efficacy, out
                                     )
-                                    if self.vub_map:
+                                    if self.has_vubs:
                                         self._try_vub_mir_on_row(
                                             agg_cols, agg_vals, c, 1.0, agg_rhs,
                                             x_lp, node_lb, node_ub, min_efficacy, out
@@ -646,7 +675,7 @@ cdef class CutManager:
         """Multi-row flow/inventory path aggregation + VUB-MIR / Flow Cover at root."""
         cdef int m = self.num_rows
         cdef int n = self.num_vars
-        if m < 2 or m > 3000 or n <= 0 or not self.vub_map:
+        if m < 2 or m > 3000 or n <= 0 or not self.has_vubs:
             return
 
         cdef const double[::1] rlhs = self.model.row_lhs
@@ -759,7 +788,7 @@ cdef class CutManager:
                             a = agg_dense[j]
                             if a >= -1e-9:
                                 continue
-                            if j not in self.vub_map:
+                            if self.vub_bin[j] < 0:
                                 prio = 100.0 + fabs(x_lp[j])
                             elif isinf(node_lb[j]) or x_lp[j] > node_lb[j] + 1e-5:
                                 prio = 1.0 + x_lp[j]
@@ -1017,7 +1046,7 @@ cdef class CutManager:
 
         for k in range(length):
             j = cols[k]
-            if vtype[j] == VAR_CONTINUOUS and j in self.vub_map:
+            if vtype[j] == VAR_CONTINUOUS and self.vub_bin[j] >= 0:
                 any_vub = True
                 break
         if not any_vub:
@@ -1042,24 +1071,24 @@ cdef class CutManager:
                     int_count += 1
                 continue
 
-            vub = self.vub_map.get(j)
+            z = self.vub_bin[j]
             use_vub = False
             c_eff = 0.0
             if (
-                vub is not None
-                and fabs(<double>vub.constant) <= 1e-9
-                and <double>vub.coeff > 1e-12
+                z >= 0
+                and fabs(self.vub_const[j]) <= 1e-9
+                and self.vub_coeff[j] > 1e-12
                 and node_lb[j] >= -1e-9
-                and node_lb[<int>vub.bin_var] >= -1e-9
-                and node_ub[<int>vub.bin_var] <= 1.0 + 1e-9
+                and node_lb[z] >= -1e-9
+                and node_ub[z] <= 1.0 + 1e-9
             ):
-                c_eff = <double>vub.coeff
+                c_eff = self.vub_coeff[j]
                 if (not isinf(node_ub[j])) and node_ub[j] < c_eff:
                     c_eff = node_ub[j]
                 if c_eff > 1e-12:
                     s_lb = x_lp[j] - node_lb[j]
                     s_ub = INFINITY if isinf(node_ub[j]) else (node_ub[j] - x_lp[j])
-                    s_vub = c_eff * x_lp[<int>vub.bin_var] - x_lp[j]
+                    s_vub = c_eff * x_lp[z] - x_lp[j]
                     if s_vub < 0.0:
                         s_vub = 0.0
                     if a < 0.0:
@@ -1070,7 +1099,6 @@ cdef class CutManager:
                             use_vub = True
 
             if use_vub:
-                z = <int>vub.bin_var
                 az = a * c_eff
                 pos = -1
                 for p in range(int_count):
@@ -2188,14 +2216,14 @@ cdef class CutManager:
         for k in range(length):
             j = cols[k]
             a = row_sign * vals[k]
-            vub = self.vub_map.get(j)
+            z = self.vub_bin[j]
             if (
                 a > 1e-9
-                and vub is not None
-                and fabs(<double>vub.constant) <= 1e-9
+                and z >= 0
+                and fabs(self.vub_const[j]) <= 1e-9
                 and node_lb[j] >= -1e-9
-                and node_lb[<int>vub.bin_var] >= -1e-9
-                and node_ub[<int>vub.bin_var] <= 1.0 + 1e-9
+                and node_lb[z] >= -1e-9
+                and node_ub[z] <= 1.0 + 1e-9
             ):
                 flow_idx.append(k)
             elif a > 0.0:
@@ -2207,8 +2235,8 @@ cdef class CutManager:
                     neg_terms.append(k)
                 elif not isinf(node_ub[j]):
                     adj_rhs -= a * node_ub[j]
-                elif vub is not None and node_ub[<int>vub.bin_var] <= 1.0 + 1e-9:
-                    adj_rhs -= a * (<double>vub.coeff)
+                elif z >= 0 and node_ub[z] <= 1.0 + 1e-9:
+                    adj_rhs -= a * self.vub_coeff[j]
                 else:
                     return
 
@@ -2224,13 +2252,12 @@ cdef class CutManager:
                 break
             j = cols[k]
             a = row_sign * vals[k]
-            vub = self.vub_map[j]
-            u_eff = <double>vub.coeff
+            u_eff = self.vub_coeff[j]
             if (not isinf(node_ub[j])) and node_ub[j] < u_eff:
                 u_eff = node_ub[j]
             mj = a * u_eff
             if mj > adj_rhs + 1e-6:
-                z = <int>vub.bin_var
+                z = self.vub_bin[j]
                 lhs_check = a * x_lp[j] - adj_rhs * x_lp[z] + neg_lp_sum
                 if lhs_check > 1e-4 * (1.0 + adj_rhs):
                     nz_count = 0
@@ -2264,14 +2291,13 @@ cdef class CutManager:
         if len(flow_idx) < 2:
             return
 
-        flow_idx.sort(key=lambda idx: x_lp[<int>self.vub_map[cols[idx]].bin_var], reverse=True)
+        flow_idx.sort(key=lambda idx: x_lp[self.vub_bin[cols[idx]]], reverse=True)
 
         cover = []
         for k in flow_idx:
             j = cols[k]
             a = row_sign * vals[k]
-            vub = self.vub_map[j]
-            u_eff = <double>vub.coeff
+            u_eff = self.vub_coeff[j]
             if (not isinf(node_ub[j])) and node_ub[j] < u_eff:
                 u_eff = node_ub[j]
             mj = a * u_eff
@@ -2291,8 +2317,7 @@ cdef class CutManager:
             k = cover[idx_pos]
             j = cols[k]
             a = row_sign * vals[k]
-            vub = self.vub_map[j]
-            u_eff = <double>vub.coeff
+            u_eff = self.vub_coeff[j]
             if (not isinf(node_ub[j])) and node_ub[j] < u_eff:
                 u_eff = node_ub[j]
             mj = a * u_eff
@@ -2309,8 +2334,7 @@ cdef class CutManager:
         for k in cover:
             j = cols[k]
             a = row_sign * vals[k]
-            vub = self.vub_map[j]
-            u_eff = <double>vub.coeff
+            u_eff = self.vub_coeff[j]
             if (not isinf(node_ub[j])) and node_ub[j] < u_eff:
                 u_eff = node_ub[j]
             mj = a * u_eff
@@ -2323,7 +2347,7 @@ cdef class CutManager:
             else:
                 self.dense_cut[j] += a
             if coeff_z > 1e-12:
-                z = <int>vub.bin_var
+                z = self.vub_bin[j]
                 if not self.in_nz[z]:
                     self.in_nz[z] = 1
                     self.nz_idx[nz_count] = z
@@ -2395,25 +2419,23 @@ cdef class CutManager:
                 if a >= -1e-12:
                     continue
                 pos_a = -a
-                vub = self.vub_map.get(j)
+                z = self.vub_bin[j]
                 use_bin = False
                 cap = 0.0
-                z = -1
                 if (
-                    vub is not None
-                    and fabs(<double>vub.constant) <= 1e-9
-                    and <double>vub.coeff > 1e-12
-                    and node_lb[<int>vub.bin_var] >= -1e-9
-                    and node_ub[<int>vub.bin_var] <= 1.0 + 1e-9
+                    z >= 0
+                    and fabs(self.vub_const[j]) <= 1e-9
+                    and self.vub_coeff[j] > 1e-12
+                    and node_lb[z] >= -1e-9
+                    and node_ub[z] <= 1.0 + 1e-9
                 ):
-                    u_eff = <double>vub.coeff
+                    u_eff = self.vub_coeff[j]
                     if (not isinf(node_ub[j])) and node_ub[j] < u_eff:
                         u_eff = node_ub[j]
                     if u_eff > 1e-12:
                         cap = pos_a * u_eff
                         if mix_demand < cap:
                             cap = mix_demand
-                        z = <int>vub.bin_var
                         if cap * x_lp[z] <= pos_a * x_lp[j] - 1e-9:
                             use_bin = True
                 if use_bin:
@@ -2452,21 +2474,20 @@ cdef class CutManager:
                 demand += a * node_lb[j]
             elif a < -1e-12:
                 pos_a = -a
-                vub = self.vub_map.get(j)
+                z = self.vub_bin[j]
                 if (
-                    vub is not None
-                    and fabs(<double>vub.constant) <= 1e-9
-                    and <double>vub.coeff > 1e-12
+                    z >= 0
+                    and fabs(self.vub_const[j]) <= 1e-9
+                    and self.vub_coeff[j] > 1e-12
                     and node_lb[j] >= -1e-9
-                    and node_lb[<int>vub.bin_var] >= -1e-9
-                    and node_ub[<int>vub.bin_var] <= 1.0 + 1e-9
+                    and node_lb[z] >= -1e-9
+                    and node_ub[z] <= 1.0 + 1e-9
                 ):
-                    u_eff = <double>vub.coeff
+                    u_eff = self.vub_coeff[j]
                     if (not isinf(node_ub[j])) and node_ub[j] < u_eff:
                         u_eff = node_ub[j]
                     if u_eff <= 1e-12:
                         continue
-                    z = <int>vub.bin_var
                     cap_add = pos_a * u_eff
                     pos = -1
                     for p in range(bin_count):
@@ -2586,16 +2607,15 @@ cdef class CutManager:
                     if vtype[j] != VAR_CONTINUOUS or lb[j] < -1e-9:
                         ok = False
                         break
-                    vub = self.vub_map.get(j)
                     if a > 1e-12:
-                        if vub is not None and fabs(<double>vub.constant) <= 1e-9 and <double>vub.coeff > 1e-12:
+                        if self.vub_bin[j] >= 0 and fabs(self.vub_const[j]) <= 1e-9 and self.vub_coeff[j] > 1e-12:
                             v_cols.append(j)
                             v_coeffs.append(a)
                         else:
                             p_cols.append(j)
                             p_coeffs.append(a)
                     elif a < -1e-12:
-                        if vub is None and fabs(a + 1.0) <= 1e-9 and len(neg_cols) < 2:
+                        if self.vub_bin[j] < 0 and fabs(a + 1.0) <= 1e-9 and len(neg_cols) < 2:
                             neg_cols.append(j)
                         else:
                             ok = False
@@ -2791,23 +2811,21 @@ cdef class CutManager:
                                 valid_interval = False
                                 break
                             cx = <double>rk.vub_coeffs[p]
-                            vub = self.vub_map.get(xj)
+                            z = self.vub_bin[xj]
                             use_bin = False
                             cap = 0.0
-                            z = -1
                             if (
-                                vub is not None
-                                and node_lb[<int>vub.bin_var] >= -1e-9
-                                and node_ub[<int>vub.bin_var] <= 1.0 + 1e-9
+                                z >= 0
+                                and node_lb[z] >= -1e-9
+                                and node_ub[z] <= 1.0 + 1e-9
                             ):
-                                u_eff = <double>vub.coeff
+                                u_eff = self.vub_coeff[xj]
                                 if (not isinf(node_ub[xj])) and node_ub[xj] < u_eff:
                                     u_eff = node_ub[xj]
                                 if u_eff > 1e-12:
                                     cap = cx * u_eff
                                     if d_cap < cap:
                                         cap = d_cap
-                                    z = <int>vub.bin_var
                                     if cap * x_lp[z] < cx * x_lp[xj] - 1e-9:
                                         use_bin = True
                             if use_bin:
@@ -2926,11 +2944,12 @@ cdef class CutManager:
         if not filtered:
             return []
 
-        obj_norm = float(np.linalg.norm(self.model.obj)) if self.num_vars > 0 else 0.0
-        filtered.sort(key=lambda c: self._score_cut(c, obj_norm), reverse=True)
+        obj_norm = self.obj_norm
+        scored = [(self._score_cut(c, obj_norm), c) for c in filtered]
+        scored.sort(key=lambda item: item[0], reverse=True)
 
         accepted = []
-        for c in filtered:
+        for _, c in scored:
             if len(accepted) >= max_cuts:
                 break
             clen = <int>len(c.cols)

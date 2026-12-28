@@ -159,7 +159,7 @@ def _run_single_dive_pass(
         best_score = math.inf
         batch_vars: list[int] = []
         for j in range(n):
-            if presolved.var_type[j] == VAR_CONTINUOUS:
+            if presolved.var_type[j] == VAR_CONTINUOUS or d_ub[j] - d_lb[j] <= config.int_tol:
                 continue
             xj = float(cur_x[j])
             dist = abs(xj - float(np.rint(xj)))
@@ -350,6 +350,10 @@ def try_partition_rounding(
 
     res = solver.warm_start_solve(snap, d_lb, d_ub, 400, False)
     stats.simplex_iterations += res.iterations
+    if (res.status != LpStatus.OPTIMAL or res.primal_values is None) and solver.num_rows > presolved.num_rows:
+        clean_solver = DualSimplexSolver(presolved, config)
+        res = clean_solver.warm_start_solve(None, d_lb, d_ub, 400, False)
+        stats.simplex_iterations += res.iterations
     sol: np.ndarray | None = None
     if res.status == LpStatus.OPTIMAL and res.primal_values is not None:
         orig_cand = post_map.unmap_solution(res.primal_values)
@@ -515,6 +519,8 @@ def try_feasibility_pump(
 
     obj_norm = float(np.linalg.norm(presolved.obj))
     alpha = 0.5 if obj_norm > 1e-9 else 0.0
+    pump_step = DualSimplexSolver(pump_model, config)
+    last_pump_snap: BasisSnapshot | None = None
 
     for _it in range(20):
         for j in range(n):
@@ -562,10 +568,18 @@ def try_feasibility_pump(
         if alpha < 0.02:
             alpha = 0.0
 
-        pump_step = DualSimplexSolver(pump_model, config)
-        res = pump_step.solve_initial(500)
+        pump_step.update_objective(pump_model.obj)
+        if last_pump_snap is None:
+            res = pump_step.solve_initial(500)
+        else:
+            res = pump_step.warm_start_solve(last_pump_snap, presolved.lb, presolved.ub, 500, False)
         if res.status != LpStatus.OPTIMAL or res.primal_values is None:
-            break
+            if last_pump_snap is not None:
+                last_pump_snap = None
+                res = pump_step.solve_initial(500)
+            if res.status != LpStatus.OPTIMAL or res.primal_values is None:
+                break
+        last_pump_snap = res.basis
         x_cur = res.primal_values
 
     return None
@@ -578,6 +592,7 @@ def try_rins(
     x_lp: np.ndarray | None,
     incumbent_orig: np.ndarray | None,
     config: SolverConfig,
+    presolved_model: MipModel | None = None,
 ) -> np.ndarray | None:
     """Relaxation Induced Neighborhood Search (RINS): fix integer/binary variables agreeing
     between current LP relaxation and best incumbent, then solve a bounded single-threaded sub-MIP.
@@ -586,6 +601,25 @@ def try_rins(
     if x_lp is None or incumbent_orig is None or n == 0 or tree_model.sos_constraints:
         return None
 
+    # If incumbent_orig violates any added root cut (e.g. non-lex incumbent vs orbitope cuts),
+    # fall back to presolved_model so RINS does not start infeasible.
+    base_model = tree_model
+    if presolved_model is not None and tree_model.num_rows > presolved_model.num_rows:
+        inc_p = np.zeros(n, dtype=np.float64)
+        for j in range(n):
+            oi = int(post_map.presolved_to_orig[j])
+            if 0 <= oi < len(incumbent_orig):
+                inc_p[j] = float(incumbent_orig[oi])
+        for i in range(presolved_model.num_rows, tree_model.num_rows):
+            rhs_i = float(tree_model.row_rhs[i])
+            if not math.isinf(rhs_i):
+                cols = tree_model.row_col_idx[i]
+                vals = tree_model.row_val[i]
+                act = float(np.dot(vals, inc_p[cols])) if len(cols) > 0 else 0.0
+                if act > rhs_i + config.feas_check_tol * (1.0 + abs(rhs_i)):
+                    base_model = presolved_model
+                    break
+
     sub_lb = tree_model.copy_lb()
     sub_ub = tree_model.copy_ub()
     fixed = 0
@@ -593,7 +627,7 @@ def try_rins(
     total_int = 0
 
     for j in range(n):
-        if tree_model.var_type[j] == VAR_CONTINUOUS or tree_model.is_semicont[j]:
+        if base_model.var_type[j] == VAR_CONTINUOUS or base_model.is_semicont[j]:
             continue
         if sub_ub[j] - sub_lb[j] <= 1e-6:
             continue
@@ -613,22 +647,22 @@ def try_rins(
 
     sub_model = MipModel(
         num_vars=n,
-        num_rows=tree_model.num_rows,
-        maximize=tree_model.maximize,
-        obj=tree_model.obj,
-        obj_offset=tree_model.obj_offset,
+        num_rows=base_model.num_rows,
+        maximize=base_model.maximize,
+        obj=base_model.obj,
+        obj_offset=base_model.obj_offset,
         lb=sub_lb,
         ub=sub_ub,
-        var_type=tree_model.var_type,
-        is_semicont=tree_model.is_semicont,
-        semi_lower=tree_model.semi_lower,
-        semi_upper=tree_model.semi_upper,
-        var_names=tree_model.var_names,
-        row_col_idx=tree_model.row_col_idx,
-        row_val=tree_model.row_val,
-        row_lhs=tree_model.row_lhs,
-        row_rhs=tree_model.row_rhs,
-        sos_constraints=tree_model.sos_constraints,
+        var_type=base_model.var_type,
+        is_semicont=base_model.is_semicont,
+        semi_lower=base_model.semi_lower,
+        semi_upper=base_model.semi_upper,
+        var_names=base_model.var_names,
+        row_col_idx=base_model.row_col_idx,
+        row_val=base_model.row_val,
+        row_lhs=base_model.row_lhs,
+        row_rhs=base_model.row_rhs,
+        sos_constraints=base_model.sos_constraints,
     )
 
     from ssclab._core.branch_and_cut import BranchAndCutSolver

@@ -1,7 +1,7 @@
 """Structural feature extraction (18 features) and zero-dependency Bayesian strategy selector.
 
 1:1 mirror of Java `ModelFeatures`, `FeatureExtractor`, and `BayesianStrategySelector`
-(mode=soft, trained_instances=102, confidence_threshold=0.6200).
+(mode=soft, trained_instances=87, confidence_threshold=0.8500).
 """
 
 from __future__ import annotations

@@ -97,19 +97,24 @@ class ConflictGraph:
     def add_conflict(self, lit_a: int, lit_b: int) -> None:
         if lit_a == lit_b or lit_a < 0 or lit_b < 0 or lit_a >= len(self._adj) or lit_b >= len(self._adj):
             return
-        self._add_edge(lit_a, lit_b)
-        self._add_edge(lit_b, lit_a)
+        cur_a = self._adj[lit_a]
+        cur_b = self._adj[lit_b]
+        if (cur_a is not None and len(cur_a) >= 64) or (cur_b is not None and len(cur_b) >= 64):
+            return
+        added_a = self._add_edge(lit_a, lit_b)
+        added_b = self._add_edge(lit_b, lit_a)
+        if added_a and added_b:
+            self._edge_count += 2
 
-    def _add_edge(self, u: int, v: int) -> None:
+    def _add_edge(self, u: int, v: int) -> bool:
         cur = self._adj[u]
         if cur is None:
             self._adj[u] = [v]
-            self._edge_count += 1
-            return
+            return True
         if v in cur or len(cur) >= 64:
-            return
+            return False
         cur.append(v)
-        self._edge_count += 1
+        return True
 
     def get_neighbors(self, lit: int) -> list[int]:
         if lit < 0 or lit >= len(self._adj):
@@ -190,6 +195,7 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
     semi_ub = orig.semi_upper.copy()
 
     protected_var = is_semi.copy()
+    is_sos_var = np.zeros(n, dtype=np.bool_)
 
     r_cols: list[np.ndarray] = [c.copy() for c in orig.row_col_idx]
     r_vals: list[np.ndarray] = [v.copy() for v in orig.row_val]
@@ -201,6 +207,7 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
         for v_idx in sos.var_indices:
             v = int(v_idx)
             protected_var[v] = True
+            is_sos_var[v] = True
             if sos.forced and sos.binary:
                 var_type[v] = VAR_BINARY
                 lb[v] = max(lb[v], 0.0)
@@ -244,10 +251,14 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
                 continue
             if is_semi[j]:
                 if ub[j] < semi_lb[j] - 1e-9:
+                    if lb[j] > 1e-9:
+                        stats.presolve_time_nanos += time.perf_counter_ns() - t0
+                        return PresolveResult(True, None, None, None, None)
                     lb[j] = 0.0
                     ub[j] = 0.0
                     is_semi[j] = False
-                    protected_var[j] = False
+                    if not is_sos_var[j]:
+                        protected_var[j] = False
                     progress = True
                 elif lb[j] > 1e-9:
                     new_lb = max(lb[j], semi_lb[j])
@@ -859,6 +870,12 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
         if not progress:
             break
 
+    # Ensure any variables fixed on the final pass (e.g. Step 3 dual fixing) are stripped before Step 5b/6/compaction
+    if not _strip_fixed_vars_from_rows(m, col_fixed, fixed_val, r_cols, r_vals, r_lhs, r_rhs, row_active, p_tol):
+        stats.presolve_time_nanos += time.perf_counter_ns() - t0
+        return PresolveResult(True, None, None, None, None)
+    fixed_before_post_steps = fixed_count
+
     # 5. MILP-only Implied-Integer Detection (equality & objective-locked bottleneck variables)
     if is_milp:
         up_l = np.zeros(n, dtype=np.int32)
@@ -1058,6 +1075,17 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
                 stats.presolve_time_nanos += time.perf_counter_ns() - t0
                 return PresolveResult(True, None, None, None, None)
 
+    # Lightweight post-Step-5b/6 FBBT & fixed-variable cascade (propagates GF(2) and orbitope zeros)
+    if fixed_count > fixed_before_post_steps:
+        ok_post, obj_offset, fixed_count, tighten_count = _run_post_fix_fbbt_and_strip(
+            n, m, obj, lb, ub, var_type, is_semi, protected_var,
+            col_fixed, fixed_val, r_cols, r_vals, r_lhs, r_rhs, row_active,
+            p_tol, obj_offset, fixed_count, tighten_count,
+        )
+        if not ok_post:
+            stats.presolve_time_nanos += time.perf_counter_ns() - t0
+            return PresolveResult(True, None, None, None, None)
+
     # Compact remaining non-fixed variables
     orig_to_presolved = np.full(n, -1, dtype=np.int32)
     presolved_to_orig_list: list[int] = []
@@ -1149,11 +1177,20 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
     mapped_orbitopes: list[list[list[int]]] = []
     if raw_packing_orbitopes:
         for raw in raw_packing_orbitopes:
-            mapped_orb = [
-                [int(orig_to_presolved[oj]) if 0 <= oj < n else -1 for oj in row]
-                for row in raw
-            ]
-            mapped_orbitopes.append(mapped_orb)
+            has_fixed_one = False
+            mapped_orb: list[list[int]] = []
+            for row in raw:
+                m_row: list[int] = []
+                for oj in row:
+                    if 0 <= oj < n and col_fixed[oj] and fixed_val[oj] > 0.5:
+                        has_fixed_one = True
+                        break
+                    m_row.append(int(orig_to_presolved[oj]) if 0 <= oj < n else -1)
+                if has_fixed_one:
+                    break
+                mapped_orb.append(m_row)
+            if not has_fixed_one:
+                mapped_orbitopes.append(mapped_orb)
 
     stats.presolve_rows_after = p_rows
     stats.presolve_cols_after = p_vars
@@ -1164,16 +1201,223 @@ def presolve(orig: MipModel, config: SolverConfig, stats: SolverStats) -> Presol
     return PresolveResult(False, presolved_model, post_map, conflict_graph, vub_map, mapped_orbitopes)
 
 
-def _bnd_key(v: float) -> tuple[int, int]:
-    if v < -1e20:
-        return (0, -1)
-    if v > 1e20:
-        return (2, 1)
-    return (1, int(round(v * 1e9)))
+def _bnd_key(v: float) -> tuple[int, int | str]:
+    if math.isinf(v):
+        return (0, -1) if v < 0.0 else (2, 1)
+    return (1, _num_key(v))
 
 
-def _num_key(v: float) -> int:
-    return int(round(v * 1e9))
+def _num_key(v: float) -> int | str:
+    if abs(v) <= 1e9:
+        return int(round(v * 1e9))
+    return f"{v:.12e}"
+
+
+def _run_post_fix_fbbt_and_strip(
+    n: int,
+    m: int,
+    obj: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    var_type: np.ndarray,
+    is_semi: np.ndarray,
+    protected_var: np.ndarray,
+    col_fixed: np.ndarray,
+    fixed_val: np.ndarray,
+    r_cols: list[np.ndarray],
+    r_vals: list[np.ndarray],
+    r_lhs: np.ndarray,
+    r_rhs: np.ndarray,
+    row_active: np.ndarray,
+    p_tol: float,
+    obj_offset: float,
+    fixed_count: int,
+    tighten_count: int,
+) -> tuple[bool, float, int, int]:
+    for _pass in range(3):
+        progress = False
+        for j in range(n):
+            if col_fixed[j]:
+                continue
+            if var_type[j] != VAR_CONTINUOUS and not is_semi[j]:
+                if not math.isinf(lb[j]):
+                    cl = math.ceil(float(lb[j]) - 1e-9)
+                    if cl > float(lb[j]) + 1e-12:
+                        lb[j] = cl
+                        tighten_count += 1
+                        progress = True
+                if not math.isinf(ub[j]):
+                    fu = math.floor(float(ub[j]) + 1e-9)
+                    if fu < float(ub[j]) - 1e-12:
+                        ub[j] = fu
+                        tighten_count += 1
+                        progress = True
+            if lb[j] > ub[j] + p_tol:
+                return False, obj_offset, fixed_count, tighten_count
+            if (not protected_var[j]) and (not math.isinf(lb[j])) and (not math.isinf(ub[j])) and (ub[j] - lb[j]) <= p_tol:
+                fv = 0.5 * (float(lb[j]) + float(ub[j]))
+                if var_type[j] != VAR_CONTINUOUS:
+                    fv = float(round(fv))
+                if fv == -0.0:
+                    fv = 0.0
+                col_fixed[j] = True
+                fixed_val[j] = fv
+                lb[j] = fv
+                ub[j] = fv
+                obj_offset += float(obj[j]) * fv
+                obj[j] = 0.0
+                fixed_count += 1
+                progress = True
+        if not _strip_fixed_vars_from_rows(m, col_fixed, fixed_val, r_cols, r_vals, r_lhs, r_rhs, row_active, p_tol):
+            return False, obj_offset, fixed_count, tighten_count
+        for i in range(m):
+            if not row_active[i]:
+                continue
+            cols = r_cols[i]
+            vals = r_vals[i]
+            rlen = len(cols)
+            if rlen == 0:
+                if (not math.isinf(r_lhs[i]) and 0.0 < float(r_lhs[i]) - p_tol) or (
+                    not math.isinf(r_rhs[i]) and 0.0 > float(r_rhs[i]) + p_tol
+                ):
+                    return False, obj_offset, fixed_count, tighten_count
+                row_active[i] = False
+                continue
+            if rlen == 1:
+                j = int(cols[0])
+                a = float(vals[0])
+                if abs(a) <= 1e-13:
+                    continue
+                if not math.isinf(r_rhs[i]):
+                    b = float(r_rhs[i]) / a
+                    if a > 0.0:
+                        if b < float(ub[j]) - 1e-12:
+                            ub[j] = b
+                            tighten_count += 1
+                            progress = True
+                    else:
+                        if b > float(lb[j]) + 1e-12:
+                            lb[j] = b
+                            tighten_count += 1
+                            progress = True
+                if not math.isinf(r_lhs[i]):
+                    b = float(r_lhs[i]) / a
+                    if a > 0.0:
+                        if b > float(lb[j]) + 1e-12:
+                            lb[j] = b
+                            tighten_count += 1
+                            progress = True
+                    else:
+                        if b < float(ub[j]) - 1e-12:
+                            ub[j] = b
+                            tighten_count += 1
+                            progress = True
+                if lb[j] > ub[j] + p_tol:
+                    return False, obj_offset, fixed_count, tighten_count
+                row_active[i] = False
+                progress = True
+                continue
+            if rlen > 64:
+                continue
+            min_act = 0.0
+            max_act = 0.0
+            inf_min = 0
+            inf_max = 0
+            inf_min_k = -1
+            inf_max_k = -1
+            for k in range(rlen):
+                j = int(cols[k])
+                a = float(vals[k])
+                lj = float(lb[j])
+                uj = float(ub[j])
+                if a > 0.0:
+                    if math.isinf(lj):
+                        inf_min += 1
+                        inf_min_k = k
+                    else:
+                        min_act += a * lj
+                    if math.isinf(uj):
+                        inf_max += 1
+                        inf_max_k = k
+                    else:
+                        max_act += a * uj
+                else:
+                    if math.isinf(uj):
+                        inf_min += 1
+                        inf_min_k = k
+                    else:
+                        min_act += a * uj
+                    if math.isinf(lj):
+                        inf_max += 1
+                        inf_max_k = k
+                    else:
+                        max_act += a * lj
+            has_r = not math.isinf(r_rhs[i])
+            has_l = not math.isinf(r_lhs[i])
+            rhs_i = float(r_rhs[i])
+            lhs_i = float(r_lhs[i])
+            if inf_min == 0 and has_r and min_act > rhs_i + p_tol * (1.0 + abs(rhs_i)):
+                return False, obj_offset, fixed_count, tighten_count
+            if inf_max == 0 and has_l and max_act < lhs_i - p_tol * (1.0 + abs(lhs_i)):
+                return False, obj_offset, fixed_count, tighten_count
+            rhs_red = (not has_r) or (inf_max == 0 and max_act <= rhs_i + p_tol)
+            lhs_red = (not has_l) or (inf_min == 0 and min_act >= lhs_i - p_tol)
+            if rhs_red and lhs_red:
+                row_active[i] = False
+                progress = True
+                continue
+            if inf_min <= 1 and has_r:
+                for k in range(rlen):
+                    if inf_min == 1 and k != inf_min_k:
+                        continue
+                    j = int(cols[k])
+                    a = float(vals[k])
+                    if abs(a) < 1e-10:
+                        continue
+                    rest_min = (min_act - a * (float(lb[j]) if a > 0.0 else float(ub[j]))) if inf_min == 0 else min_act
+                    nb = (rhs_i - rest_min) / a
+                    if a > 0.0:
+                        if nb < float(ub[j]) - 1e-9 * (1.0 + abs(float(ub[j]))):
+                            ub[j] = nb
+                            tighten_count += 1
+                            progress = True
+                            if lb[j] > ub[j] + p_tol:
+                                return False, obj_offset, fixed_count, tighten_count
+                    else:
+                        if nb > float(lb[j]) + 1e-9 * (1.0 + abs(float(lb[j]))):
+                            lb[j] = nb
+                            tighten_count += 1
+                            progress = True
+                            if lb[j] > ub[j] + p_tol:
+                                return False, obj_offset, fixed_count, tighten_count
+            if inf_max <= 1 and has_l:
+                for k in range(rlen):
+                    if inf_max == 1 and k != inf_max_k:
+                        continue
+                    j = int(cols[k])
+                    a = float(vals[k])
+                    if abs(a) < 1e-10:
+                        continue
+                    rest_max = (max_act - a * (float(ub[j]) if a > 0.0 else float(lb[j]))) if inf_max == 0 else max_act
+                    nb = (lhs_i - rest_max) / a
+                    if a > 0.0:
+                        if nb > float(lb[j]) + 1e-9 * (1.0 + abs(float(lb[j]))):
+                            lb[j] = nb
+                            tighten_count += 1
+                            progress = True
+                            if lb[j] > ub[j] + p_tol:
+                                return False, obj_offset, fixed_count, tighten_count
+                    else:
+                        if nb < float(ub[j]) - 1e-9 * (1.0 + abs(float(ub[j]))):
+                            ub[j] = nb
+                            tighten_count += 1
+                            progress = True
+                            if lb[j] > ub[j] + p_tol:
+                                return False, obj_offset, fixed_count, tighten_count
+        if not progress:
+            break
+    ok_fin = _strip_fixed_vars_from_rows(m, col_fixed, fixed_val, r_cols, r_vals, r_lhs, r_rhs, row_active, p_tol)
+    return ok_fin, obj_offset, fixed_count, tighten_count
 
 
 def _apply_exact_gf2_parity_fixing(
@@ -1629,6 +1873,7 @@ def _apply_exact_symmetry_breaking(
                         for rr, _ in col_rows[v]:
                             if row_active[rr] and rr not in blocks_rows[bk] and rr not in coupling_rows:
                                 touched_rows.add(rr)
+                wave_claim: dict[int, int] = {}
                 for rr in touched_rows:
                     hit_blocks: set[int] = set()
                     for c in r_cols[rr]:
@@ -1637,6 +1882,8 @@ def _apply_exact_symmetry_breaking(
                             hit_blocks.add(b)
                     if len(hit_blocks) == K:
                         coupling_rows.add(rr)
+                        for b in range(K):
+                            blocks_rows[b].discard(rr)
                     elif len(hit_blocks) == 1:
                         bk = next(iter(hit_blocks))
                         blocks_rows[bk].add(rr)
@@ -1655,18 +1902,25 @@ def _apply_exact_symmetry_breaking(
                                     if in_other:
                                         break
                                 if not in_other:
-                                    if used_vars[ci] or col_fixed[ci] or protected_var[ci] or is_semi[ci]:
-                                        ok = False
-                                        break
-                                    block_of_var[ci] = bk
-                                    blocks_vars[bk].add(ci)
-                                    touched_block_vars.append(ci)
-                                    changed = True
-                        if not ok:
-                            break
+                                    prev_claim = wave_claim.get(ci)
+                                    if prev_claim is None:
+                                        wave_claim[ci] = bk
+                                    elif prev_claim != bk:
+                                        wave_claim[ci] = -2
                     else:
                         ok = False
                         break
+                if ok and wave_claim:
+                    for ci, bk in wave_claim.items():
+                        if bk < 0:
+                            continue
+                        if used_vars[ci] or col_fixed[ci] or protected_var[ci] or is_semi[ci]:
+                            ok = False
+                            break
+                        block_of_var[ci] = bk
+                        blocks_vars[bk].add(ci)
+                        touched_block_vars.append(ci)
+                        changed = True
 
         if ok:
             if len({len(s) for s in blocks_vars}) != 1 or len({len(s) for s in blocks_rows}) != 1:
@@ -1674,9 +1928,9 @@ def _apply_exact_symmetry_breaking(
 
         row_sig_cache: dict[int, tuple] = {}
         if ok:
-            b0_rsigs = sorted(_row_local_sig(r, blocks_vars[0]) for r in blocks_rows[0])
             for r in blocks_rows[0]:
                 row_sig_cache[r] = _row_local_sig(r, blocks_vars[0])
+            b0_rsigs = sorted(row_sig_cache[r] for r in blocks_rows[0])
             for bk in range(1, K):
                 bk_sigs = []
                 for r in blocks_rows[bk]:
@@ -1867,46 +2121,80 @@ def _apply_exact_symmetry_breaking(
 def _extract_conflicts(model: MipModel, tol: float) -> ConflictGraph:
     cg = ConflictGraph(model.num_vars)
     for i in range(model.num_rows):
-        if math.isinf(model.row_rhs[i]):
+        has_rhs = not math.isinf(model.row_rhs[i])
+        has_lhs = not math.isinf(model.row_lhs[i])
+        if not has_rhs and not has_lhs:
             continue
         cols = model.row_col_idx[i]
         vals = model.row_val[i]
         if len(cols) < 2 or len(cols) > 60:
             continue
         min_act = 0.0
-        finite_min = True
+        max_act = 0.0
+        finite_min = has_rhs
+        finite_max = has_lhs
         for k in range(len(cols)):
             j = int(cols[k])
             a = float(vals[k])
-            if a > 0.0:
-                if math.isinf(model.lb[j]):
-                    finite_min = False
-                    break
-                min_act += a * float(model.lb[j])
-            else:
-                if math.isinf(model.ub[j]):
-                    finite_min = False
-                    break
-                min_act += a * float(model.ub[j])
-        if not finite_min:
+            lj = float(model.lb[j])
+            uj = float(model.ub[j])
+            if finite_min:
+                if a > 0.0:
+                    if math.isinf(lj):
+                        finite_min = False
+                    else:
+                        min_act += a * lj
+                else:
+                    if math.isinf(uj):
+                        finite_min = False
+                    else:
+                        min_act += a * uj
+            if finite_max:
+                if a > 0.0:
+                    if math.isinf(uj):
+                        finite_max = False
+                    else:
+                        max_act += a * uj
+                else:
+                    if math.isinf(lj):
+                        finite_max = False
+                    else:
+                        max_act += a * lj
+            if not finite_min and not finite_max:
+                break
+        if not finite_min and not finite_max:
             continue
 
         rhs_i = float(model.row_rhs[i])
+        lhs_i = float(model.row_lhs[i])
         for p in range(len(cols)):
             j1 = int(cols[p])
             if model.var_type[j1] != VAR_BINARY:
                 continue
             a1 = float(vals[p])
+            l1 = float(model.lb[j1])
+            u1 = float(model.ub[j1])
             for q in range(p + 1, len(cols)):
                 j2 = int(cols[q])
                 if model.var_type[j2] != VAR_BINARY:
                     continue
                 a2 = float(vals[q])
+                l2 = float(model.lb[j2])
+                u2 = float(model.ub[j2])
                 for v1 in (0, 1):
-                    c1 = a1 * (v1 - float(model.lb[j1])) if a1 > 0.0 else a1 * (v1 - float(model.ub[j1]))
+                    c1_min = (a1 * (v1 - l1) if a1 > 0.0 else a1 * (v1 - u1)) if finite_min else 0.0
+                    c1_max = (a1 * (v1 - u1) if a1 > 0.0 else a1 * (v1 - l1)) if finite_max else 0.0
                     for v2 in (0, 1):
-                        c2 = a2 * (v2 - float(model.lb[j2])) if a2 > 0.0 else a2 * (v2 - float(model.ub[j2]))
-                        if min_act + c1 + c2 > rhs_i + tol:
+                        conflict = False
+                        if finite_min:
+                            c2_min = a2 * (v2 - l2) if a2 > 0.0 else a2 * (v2 - u2)
+                            if min_act + c1_min + c2_min > rhs_i + tol:
+                                conflict = True
+                        if (not conflict) and finite_max:
+                            c2_max = a2 * (v2 - u2) if a2 > 0.0 else a2 * (v2 - l2)
+                            if max_act + c1_max + c2_max < lhs_i - tol:
+                                conflict = True
+                        if conflict:
                             lit1 = 2 * j1 if v1 == 1 else 2 * j1 + 1
                             lit2 = 2 * j2 if v2 == 1 else 2 * j2 + 1
                             cg.add_conflict(lit1, lit2)

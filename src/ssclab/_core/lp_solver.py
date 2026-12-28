@@ -110,7 +110,8 @@ def _verify_original_dual(
     p_tol = max(1e-6, cfg.feas_check_tol * 10.0)
     maximize = model.maximize
 
-    dual_obj = float(model.obj_offset)
+    sense_sign = -1.0 if maximize else 1.0
+    dual_obj = sense_sign * float(model.obj_offset)
 
     for i in range(m):
         yi = float(y[i])
@@ -134,9 +135,22 @@ def _verify_original_dual(
                 return False
             dual_obj += float(model.row_lhs[i]) * yi
         elif has_lhs and has_rhs:
-            dual_obj += float(model.row_rhs[i]) * yi
+            lhs_i = float(model.row_lhs[i])
+            rhs_i = float(model.row_rhs[i])
+            if abs(rhs_i - lhs_i) <= 1e-12:
+                dual_obj += rhs_i * yi
+            else:
+                if (yi > d_tol) if maximize else (yi < -d_tol):
+                    if abs(rhs_i - act) > p_tol * (1.0 + abs(rhs_i)):
+                        return False
+                    dual_obj += rhs_i * yi
+                elif (yi < -d_tol) if maximize else (yi > d_tol):
+                    if abs(act - lhs_i) > p_tol * (1.0 + abs(lhs_i)):
+                        return False
+                    dual_obj += lhs_i * yi
+                else:
+                    dual_obj += act * yi
 
-    sense_sign = -1.0 if maximize else 1.0
     for j in range(n):
         rj = float(r[j])
         if not math.isfinite(rj):

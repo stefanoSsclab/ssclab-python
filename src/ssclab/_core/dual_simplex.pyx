@@ -585,6 +585,11 @@ cdef class DualSimplexSolver:
                         self.var_status[j] = ST_AT_UPPER if not isinf(self.ub[j]) else ST_FREE
                     elif self.var_status[j] == ST_AT_UPPER and isinf(self.ub[j]):
                         self.var_status[j] = ST_AT_LOWER if not isinf(self.lb[j]) else ST_FREE
+                    elif self.var_status[j] == ST_FREE:
+                        if not isinf(self.lb[j]):
+                            self.var_status[j] = ST_AT_LOWER
+                        elif not isinf(self.ub[j]):
+                            self.var_status[j] = ST_AT_UPPER
         else:
             self._init_all_logical_basis_c()
 
@@ -593,9 +598,14 @@ cdef class DualSimplexSolver:
             status_code = self._solve_internal_c(max_iter, need_refactor, &total_iter)
         return self._build_lp_result(status_code, total_iter)
 
+    def update_objective(self, const double[::1] new_obj) -> None:
+        if self.n > 0:
+            memcpy(self.orig_cost, &new_obj[0], self.n * sizeof(double))
+            memcpy(self.cost, &new_obj[0], self.n * sizeof(double))
+        self.perturbed = False
+
     def add_cuts_and_reoptimize(self, cuts, int max_iter):
-        cdef int k, t, row_idx, logical_col, new_m, clen, total_iter = 0, status_code
-        cdef double act
+        cdef int row_idx, logical_col, new_m, clen, total_iter = 0, status_code
         cdef const int[::1] cols_v
         cdef const double[::1] vals_v
 
@@ -631,11 +641,7 @@ cdef class DualSimplexSolver:
             self.var_status[logical_col] = ST_BASIC
             self.pi[row_idx] = 0.0
             self.dse_weight[row_idx] = 1.0
-
-            act = 0.0
-            for t in range(clen):
-                act += vals_v[t] * self._get_current_var_value_c(cols_v[t])
-            self.xB[row_idx] = act
+            self.xB[row_idx] = 0.0
 
         self.m = new_m
         self.total_cols = self.n + self.m
@@ -739,6 +745,11 @@ cdef class DualSimplexSolver:
                         self.var_status[j] = ST_AT_UPPER if not isinf(self.ub[j]) else ST_FREE
                     elif self.var_status[j] == ST_AT_UPPER and isinf(self.ub[j]):
                         self.var_status[j] = ST_AT_LOWER if not isinf(self.lb[j]) else ST_FREE
+                    elif self.var_status[j] == ST_FREE:
+                        if not isinf(self.lb[j]):
+                            self.var_status[j] = ST_AT_LOWER
+                        elif not isinf(self.ub[j]):
+                            self.var_status[j] = ST_AT_UPPER
         else:
             self._init_all_logical_basis_c()
 
@@ -780,9 +791,10 @@ cdef class DualSimplexSolver:
         double* out_obj,
         int* out_iters,
     ) noexcept nogil:
-        cdef int i, j, col, total_iter = 0, status_code
-        cdef bint was_hot, basis_changed = False
-        cdef double obj, xv
+        cdef int i, j, col, total_iter = 0, status_code, prev_etas
+        cdef long long prev_refactors
+        cdef bint was_hot
+        cdef double obj
 
         if new_lb > new_ub + self.primal_tol:
             out_iters[0] = 0
@@ -804,6 +816,8 @@ cdef class DualSimplexSolver:
             memcpy(self.sb_saved_lb, self.lb, self.n * sizeof(double))
             memcpy(self.sb_saved_ub, self.ub, self.n * sizeof(double))
         was_hot = self.has_hot_lu
+        prev_refactors = self.lu.refactor_count
+        prev_etas = self.lu.eta_count
 
         self.lb[var_idx] = new_lb
         self.ub[var_idx] = new_ub
@@ -816,9 +830,17 @@ cdef class DualSimplexSolver:
                 self.var_status[var_idx] = ST_AT_UPPER
             elif self.var_status[var_idx] == ST_AT_UPPER and isinf(new_ub):
                 self.var_status[var_idx] = ST_AT_LOWER
+            elif self.var_status[var_idx] == ST_FREE:
+                if not isinf(new_lb):
+                    self.var_status[var_idx] = ST_AT_LOWER
+                elif not isinf(new_ub):
+                    self.var_status[var_idx] = ST_AT_UPPER
 
         status_code = self._solve_internal_c(iter_limit, not self.has_hot_lu, &total_iter)
         out_iters[0] = total_iter
+        if self.perturbed:
+            memcpy(self.cost, self.orig_cost, self.total_cols * sizeof(double))
+            self.perturbed = False
 
         if status_code == LP_OPTIMAL:
             obj = self.obj_offset
@@ -835,11 +857,7 @@ cdef class DualSimplexSolver:
         else:
             out_obj[0] = NAN
 
-        # Restore exact previous state
-        for i in range(self.m):
-            if self.basis[i] != self.sb_saved_basis[i]:
-                basis_changed = True
-                break
+        # Restore exact previous state (O(1) eta rollback preserves hot LU when no refactor occurred)
         memcpy(self.basis, self.sb_saved_basis, self.m * sizeof(int))
         memcpy(self.var_status, self.sb_saved_status, self.total_cols * sizeof(signed char))
         memcpy(self.dse_weight, self.sb_saved_dse, self.m * sizeof(double))
@@ -851,13 +869,18 @@ cdef class DualSimplexSolver:
             memcpy(self.ub, self.sb_saved_ub, self.n * sizeof(double))
             memcpy(self.saved_node_lb, self.sb_saved_lb, self.n * sizeof(double))
             memcpy(self.saved_node_ub, self.sb_saved_ub, self.n * sizeof(double))
-        if basis_changed or (not was_hot) or self.lu.eta_count > 0:
+        if was_hot and self.lu.refactor_count == prev_refactors and self.lu.eta_count >= prev_etas:
+            if self.lu.eta_count > prev_etas:
+                self.lu.truncate_etas_c(prev_etas)
+            self.has_hot_lu = True
+        else:
             self.has_hot_lu = False
         return status_code
 
     def strong_branch_probe(self, int var_idx, double new_lb, double new_ub, int iter_limit):
-        cdef int i, total_iter = 0, status_code
-        cdef bint was_hot, basis_changed = False
+        cdef int total_iter = 0, status_code, prev_etas
+        cdef long long prev_refactors
+        cdef bint was_hot
 
         if new_lb > new_ub + self.primal_tol:
             return LpResult(LpStatus.INFEASIBLE, INFINITY, None, None, 0)
@@ -875,6 +898,8 @@ cdef class DualSimplexSolver:
             memcpy(self.sb_saved_lb, self.lb, self.n * sizeof(double))
             memcpy(self.sb_saved_ub, self.ub, self.n * sizeof(double))
         was_hot = self.has_hot_lu
+        prev_refactors = self.lu.refactor_count
+        prev_etas = self.lu.eta_count
 
         self.lb[var_idx] = new_lb
         self.ub[var_idx] = new_ub
@@ -887,17 +912,21 @@ cdef class DualSimplexSolver:
                 self.var_status[var_idx] = ST_AT_UPPER
             elif self.var_status[var_idx] == ST_AT_UPPER and isinf(new_ub):
                 self.var_status[var_idx] = ST_AT_LOWER
+            elif self.var_status[var_idx] == ST_FREE:
+                if not isinf(new_lb):
+                    self.var_status[var_idx] = ST_AT_LOWER
+                elif not isinf(new_ub):
+                    self.var_status[var_idx] = ST_AT_UPPER
 
         with nogil:
             status_code = self._solve_internal_c(iter_limit, not self.has_hot_lu, &total_iter)
+            if self.perturbed:
+                memcpy(self.cost, self.orig_cost, self.total_cols * sizeof(double))
+                self.perturbed = False
 
         res = self._build_lp_result(status_code, total_iter)
 
-        # Restore exact previous state
-        for i in range(self.m):
-            if self.basis[i] != self.sb_saved_basis[i]:
-                basis_changed = True
-                break
+        # Restore exact previous state (O(1) eta rollback preserves hot LU when no refactor occurred)
         memcpy(self.basis, self.sb_saved_basis, self.m * sizeof(int))
         memcpy(self.var_status, self.sb_saved_status, self.total_cols * sizeof(signed char))
         memcpy(self.dse_weight, self.sb_saved_dse, self.m * sizeof(double))
@@ -909,7 +938,11 @@ cdef class DualSimplexSolver:
             memcpy(self.ub, self.sb_saved_ub, self.n * sizeof(double))
             memcpy(self.saved_node_lb, self.sb_saved_lb, self.n * sizeof(double))
             memcpy(self.saved_node_ub, self.sb_saved_ub, self.n * sizeof(double))
-        if basis_changed or (not was_hot) or self.lu.eta_count > 0:
+        if was_hot and self.lu.refactor_count == prev_refactors and self.lu.eta_count >= prev_etas:
+            if self.lu.eta_count > prev_etas:
+                self.lu.truncate_etas_c(prev_etas)
+            self.has_hot_lu = True
+        else:
             self.has_hot_lu = False
         return res
 
@@ -1542,7 +1575,9 @@ cdef class DualSimplexSolver:
                 self.var_status[leave_col] = ST_AT_LOWER if leave_delta > 0.0 else ST_AT_UPPER
 
             # Record eta update
-            self.lu.update_c(leave_row, self.ftran_work, pivot_ftran)
+            if self.lu.update_c(leave_row, self.ftran_work, pivot_ftran) != 0:
+                iter_out[0] = it
+                return LP_NUMERICAL_ERROR
 
             # Degeneracy detection (any zero dual step theta <= 1e-13, including BFRT zero-step flips)
             if theta <= 1e-13:

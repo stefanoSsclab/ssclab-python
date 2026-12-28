@@ -83,8 +83,13 @@ cdef class NodePropagator:
     cdef int* chg_var
     cdef double* chg_lb
     cdef double* chg_ub
+    cdef int* chg_stamp
+    cdef int* chg_pos
     cdef int chg_cap
 
+    cdef inline void _record_change_c(
+        self, int j, double lb_j, double ub_j, int cur_stamp, int* chg_cnt_p
+    ) noexcept nogil
     cdef inline int _enqueue_rows_c(self, int j, int cur_stamp, int q_tail, int q_cap) noexcept nogil
     cdef inline int _propagate_conflicts_c(
         self, int j, double* lb, double* ub, int cur_stamp, int q_tail, int q_cap, int* chg_cnt_p

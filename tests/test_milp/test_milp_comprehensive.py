@@ -288,3 +288,40 @@ def test_parallel_determinism() -> None:
         mp = MILP(text).set_threads_number(tn)
         assert mp.resolve() == SolutionType.OPTIMAL
         assert mp.get_solution().optimum_value == pytest.approx(opt1, abs=TOL)
+
+
+def test_best_estimate_cutoff_does_not_wipe_open_tree() -> None:
+    """Regression test: popping a cut-off node from Best-Estimate heap must NOT clear bb_heap_."""
+    from ssclab._core.branch_and_cut import BranchAndCutSolver
+    from ssclab.config import SolverConfig
+
+    # 18-binary multi-knapsack solved with cuts disabled so B&B explores many nodes
+    # and repeatedly hits Best-Estimate pops whose parent_bound >= cutoff while better nodes remain open.
+    text = (
+        "max: 42 X1 + 37 X2 + 51 X3 + 29 X4 + 44 X5 + 33 X6 + 48 X7 + 31 X8 + 39 X9 "
+        "+ 46 X10 + 27 X11 + 53 X12 + 35 X13 + 41 X14 + 38 X15 + 45 X16 + 32 X17 + 49 X18\n"
+        "     13 X1 + 11 X2 + 17 X3 + 9 X4 + 14 X5 + 10 X6 + 16 X7 + 10 X8 + 12 X9 "
+        "+ 15 X10 + 8 X11 + 18 X12 + 11 X13 + 13 X14 + 12 X15 + 15 X16 + 10 X17 + 16 X18 <= 82\n"
+        "     9 X1 + 14 X2 + 12 X3 + 11 X4 + 13 X5 + 15 X6 + 10 X7 + 12 X8 + 14 X9 "
+        "+ 11 X10 + 13 X11 + 9 X12 + 15 X13 + 12 X14 + 14 X15 + 10 X16 + 13 X17 + 11 X18 <= 78\n"
+        "     11 X1 + 10 X2 + 13 X3 + 14 X4 + 9 X5 + 12 X6 + 15 X7 + 13 X8 + 10 X9 "
+        "+ 14 X10 + 11 X11 + 12 X12 + 10 X13 + 15 X14 + 11 X15 + 13 X16 + 14 X17 + 9 X18 <= 75\n"
+        "     bin X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16, X17, X18\n"
+    )
+    ref_milp = MILP(text).set_threads_number(MILPThreadsNumber.N_1)
+    assert ref_milp.resolve() == SolutionType.OPTIMAL
+    expected_opt = ref_milp.get_solution().optimum_value
+
+    model = ref_milp._original_problem.to_mip_model(is_milp=True)
+    for threads in (1, 4):
+        cfg = SolverConfig()
+        cfg.num_threads = threads
+        cfg.enable_cuts = False
+        cfg.enable_dynamic_adaptation = False
+        cfg.base_estimate_period = 2  # maximize Best-Estimate pops
+        out = BranchAndCutSolver(model, cfg).solve()
+        assert out.status == SolutionType.OPTIMUM
+        assert out.incumbent_values is not None
+        got_opt = model.evaluate_original_objective(out.incumbent_values)
+        assert got_opt == pytest.approx(expected_opt, abs=TOL)
+

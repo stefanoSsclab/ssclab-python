@@ -198,13 +198,16 @@ cdef class SparseMatrix:
         if self.m >= self.row_capacity:
             new_cap = self.row_capacity * 2
             new_rcols = <int**>realloc(self.row_cols, new_cap * sizeof(int*))
+            if new_rcols != NULL:
+                self.row_cols = new_rcols
             new_rvals = <double**>realloc(self.row_vals, new_cap * sizeof(double*))
+            if new_rvals != NULL:
+                self.row_vals = new_rvals
             new_rlen = <int*>realloc(self.row_len, new_cap * sizeof(int))
+            if new_rlen != NULL:
+                self.row_len = new_rlen
             if new_rcols == NULL or new_rvals == NULL or new_rlen == NULL:
                 return -1
-            self.row_cols = new_rcols
-            self.row_vals = new_rvals
-            self.row_len = new_rlen
             for k in range(self.row_capacity, new_cap):
                 self.row_cols[k] = NULL
                 self.row_vals[k] = NULL
@@ -231,11 +234,13 @@ cdef class SparseMatrix:
                 if new_ccap < 4:
                     new_ccap = 4
                 new_crows = <int*>realloc(self.col_rows[j], new_ccap * sizeof(int))
+                if new_crows != NULL:
+                    self.col_rows[j] = new_crows
                 new_cvals = <double*>realloc(self.col_vals[j], new_ccap * sizeof(double))
+                if new_cvals != NULL:
+                    self.col_vals[j] = new_cvals
                 if new_crows == NULL or new_cvals == NULL:
                     return -1
-                self.col_rows[j] = new_crows
-                self.col_vals[j] = new_cvals
                 self.col_cap[j] = new_ccap
             self.col_rows[j][clen] = new_row
             self.col_vals[j][clen] = vals[k]

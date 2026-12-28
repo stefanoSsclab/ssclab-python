@@ -30,6 +30,7 @@ cdef class SparseLU:
     cdef int max_etas
     cdef int eta_count
     cdef int eta_total_nnz
+    cdef long long refactor_count
     cdef int* eta_pivot_row
     cdef double* eta_pivot_val
     cdef int** eta_idx
@@ -53,6 +54,7 @@ cdef class SparseLU:
 
     cdef int get_refactor_frequency_c(self) noexcept nogil
     cdef bint needs_refactor_c(self) noexcept nogil
+    cdef void truncate_etas_c(self, int target_eta_count) noexcept nogil
     cdef bint factorize_c(self, SparseMatrix mat, const int* basis, int dim) noexcept nogil
     cdef int update_c(self, int pivot_row, const double* d, double pivot_val) noexcept nogil
     cdef void ftran_c(self, double* x) noexcept nogil

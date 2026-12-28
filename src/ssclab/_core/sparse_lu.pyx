@@ -278,8 +278,24 @@ cdef class SparseLU:
     cdef int get_refactor_frequency_c(self) noexcept nogil:
         cdef int third = self.m // 3
         cdef int inner = third if third > 35 else 35
-        cdef int clamped = inner if inner < 80 else 80
-        return clamped if clamped > 35 else 35
+        return inner if inner < 80 else 80
+
+    cdef void truncate_etas_c(self, int target_eta_count) noexcept nogil:
+        cdef int e
+        if target_eta_count < 0 or target_eta_count >= self.eta_count:
+            return
+        for e in range(target_eta_count, self.eta_count):
+            if self.eta_idx[e] != NULL:
+                free(self.eta_idx[e])
+                self.eta_idx[e] = NULL
+            if self.eta_val[e] != NULL:
+                free(self.eta_val[e])
+                self.eta_val[e] = NULL
+            self.eta_total_nnz -= self.eta_len[e]
+            self.eta_len[e] = 0
+        if self.eta_total_nnz < 0:
+            self.eta_total_nnz = 0
+        self.eta_count = target_eta_count
 
     def get_refactor_frequency(self) -> int:
         return self.get_refactor_frequency_c()
@@ -323,7 +339,7 @@ cdef class SparseLU:
         cdef int sq_tail = 0
 
         cdef int step, piv_row, piv_col, code, pass_idx, rem_step
-        cdef bint is_singleton, success = True
+        cdef bint is_singleton
         cdef int p_row_len, u_count, l_count, c_len_piv, r_len, nz_cnt, new_len, new_cap
         cdef int* p_cols
         cdef double* p_vals
@@ -339,6 +355,7 @@ cdef class SparseLU:
         cdef double tau
 
         self.m = dim
+        self.refactor_count += 1
         self._free_eta_entries()
         self.singular = False
         self.singular_count = 0
@@ -796,17 +813,22 @@ cdef class SparseLU:
         if self.eta_count >= self.max_etas:
             new_max = self.max_etas * 2
             new_pr = <int*>realloc(self.eta_pivot_row, new_max * sizeof(int))
+            if new_pr != NULL:
+                self.eta_pivot_row = new_pr
             new_pv = <double*>realloc(self.eta_pivot_val, new_max * sizeof(double))
+            if new_pv != NULL:
+                self.eta_pivot_val = new_pv
             new_ei = <int**>realloc(self.eta_idx, new_max * sizeof(int*))
+            if new_ei != NULL:
+                self.eta_idx = new_ei
             new_ev = <double**>realloc(self.eta_val, new_max * sizeof(double*))
+            if new_ev != NULL:
+                self.eta_val = new_ev
             new_el = <int*>realloc(self.eta_len, new_max * sizeof(int))
+            if new_el != NULL:
+                self.eta_len = new_el
             if new_pr == NULL or new_pv == NULL or new_ei == NULL or new_ev == NULL or new_el == NULL:
                 return -1
-            self.eta_pivot_row = new_pr
-            self.eta_pivot_val = new_pv
-            self.eta_idx = new_ei
-            self.eta_val = new_ev
-            self.eta_len = new_el
             for i in range(self.max_etas, new_max):
                 self.eta_idx[i] = NULL
                 self.eta_val[i] = NULL

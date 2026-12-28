@@ -386,6 +386,10 @@ cdef int try_rounding_c(
                 val = _clamp_c(floor(val), node_lb[j], node_ub[j])
             else:
                 val = _clamp_c(rv, node_lb[j], node_ub[j])
+        if p_is_semicont[j] != 0:
+            sl = p_semi_lower[j]
+            if val < sl - primal_tol:
+                val = sl if val >= 0.5 * sl else 0.0
         cand_buf[j] = val
 
     _unmap_solution_c(
@@ -932,7 +936,7 @@ cdef class NodePropagator:
 
         cdef int q_cap = num_rows if num_rows > 16 else 16
         cdef int v_cap = num_vars if num_vars > 16 else 16
-        self.chg_cap = (num_vars * 4) if (num_vars * 4) > 64 else 64
+        self.chg_cap = v_cap
 
         self.row_queue = <int*>malloc(<size_t>q_cap * sizeof(int))
         self.row_stamp = <int*>calloc(<size_t>q_cap, sizeof(int))
@@ -940,9 +944,12 @@ cdef class NodePropagator:
         self.chg_var = <int*>malloc(<size_t>self.chg_cap * sizeof(int))
         self.chg_lb = <double*>malloc(<size_t>self.chg_cap * sizeof(double))
         self.chg_ub = <double*>malloc(<size_t>self.chg_cap * sizeof(double))
+        self.chg_stamp = <int*>calloc(<size_t>v_cap, sizeof(int))
+        self.chg_pos = <int*>malloc(<size_t>v_cap * sizeof(int))
         if (
             self.row_queue == NULL or self.row_stamp == NULL or self.seed_buf == NULL
             or self.chg_var == NULL or self.chg_lb == NULL or self.chg_ub == NULL
+            or self.chg_stamp == NULL or self.chg_pos == NULL
         ):
             raise MemoryError("Failed to allocate NodePropagator buffers")
 
@@ -953,6 +960,26 @@ cdef class NodePropagator:
         if self.chg_var != NULL: free(self.chg_var)
         if self.chg_lb != NULL: free(self.chg_lb)
         if self.chg_ub != NULL: free(self.chg_ub)
+        if self.chg_stamp != NULL: free(self.chg_stamp)
+        if self.chg_pos != NULL: free(self.chg_pos)
+
+    cdef inline void _record_change_c(
+        self, int j, double lb_j, double ub_j, int cur_stamp, int* chg_cnt_p
+    ) noexcept nogil:
+        cdef int pos
+        if self.chg_stamp[j] == cur_stamp:
+            pos = self.chg_pos[j]
+            self.chg_lb[pos] = lb_j
+            self.chg_ub[pos] = ub_j
+        else:
+            pos = chg_cnt_p[0]
+            if pos < self.chg_cap:
+                self.chg_stamp[j] = cur_stamp
+                self.chg_pos[j] = pos
+                self.chg_var[pos] = j
+                self.chg_lb[pos] = lb_j
+                self.chg_ub[pos] = ub_j
+                chg_cnt_p[0] = pos + 1
 
     cdef inline int _enqueue_rows_c(self, int j, int cur_stamp, int q_tail, int q_cap) noexcept nogil:
         cdef int start = self.csc_col_ptr[j]
@@ -992,24 +1019,14 @@ cdef class NodePropagator:
                     return -1
                 if ub[nb_var] > 1e-6:
                     ub[nb_var] = 0.0
-                    cc = chg_cnt_p[0]
-                    if cc < self.chg_cap:
-                        self.chg_var[cc] = nb_var
-                        self.chg_lb[cc] = lb[nb_var]
-                        self.chg_ub[cc] = 0.0
-                        chg_cnt_p[0] = cc + 1
+                    self._record_change_c(nb_var, lb[nb_var], 0.0, cur_stamp, chg_cnt_p)
                     q_tail = self._enqueue_rows_c(nb_var, cur_stamp, q_tail, q_cap)
             else:
                 if ub[nb_var] < 1.0 - 1e-5:
                     return -1
                 if lb[nb_var] < 1.0 - 1e-6:
                     lb[nb_var] = 1.0
-                    cc = chg_cnt_p[0]
-                    if cc < self.chg_cap:
-                        self.chg_var[cc] = nb_var
-                        self.chg_lb[cc] = 1.0
-                        self.chg_ub[cc] = ub[nb_var]
-                        chg_cnt_p[0] = cc + 1
+                    self._record_change_c(nb_var, 1.0, ub[nb_var], cur_stamp, chg_cnt_p)
                     q_tail = self._enqueue_rows_c(nb_var, cur_stamp, q_tail, q_cap)
         return q_tail
 
@@ -1047,6 +1064,7 @@ cdef class NodePropagator:
         self.stamp += 1
         if self.stamp >= INT_MAX - 1:
             memset(self.row_stamp, 0, <size_t>q_cap * sizeof(int))
+            memset(self.chg_stamp, 0, <size_t>(self.num_vars if self.num_vars > 16 else 16) * sizeof(int))
             self.stamp = 1
         cur_stamp = self.stamp
 
@@ -1116,12 +1134,7 @@ cdef class NodePropagator:
                             if self._is_sig_ub_c(j, imp_ub, ub[j]):
                                 new_ub = lb[j] if lb[j] > imp_ub else imp_ub
                                 ub[j] = new_ub
-                                cc = chg_cnt_p[0]
-                                if cc < self.chg_cap:
-                                    self.chg_var[cc] = j
-                                    self.chg_lb[cc] = lb[j]
-                                    self.chg_ub[cc] = new_ub
-                                    chg_cnt_p[0] = cc + 1
+                                self._record_change_c(j, lb[j], new_ub, cur_stamp, chg_cnt_p)
                                 q_tail = self._enqueue_rows_c(j, cur_stamp, q_tail, q_cap)
                                 q_tail = self._propagate_conflicts_c(j, lb, ub, cur_stamp, q_tail, q_cap, chg_cnt_p)
                                 if q_tail < 0:
@@ -1133,12 +1146,7 @@ cdef class NodePropagator:
                             if self._is_sig_lb_c(j, imp_lb, lb[j]):
                                 new_lb = ub[j] if ub[j] < imp_lb else imp_lb
                                 lb[j] = new_lb
-                                cc = chg_cnt_p[0]
-                                if cc < self.chg_cap:
-                                    self.chg_var[cc] = j
-                                    self.chg_lb[cc] = new_lb
-                                    self.chg_ub[cc] = ub[j]
-                                    chg_cnt_p[0] = cc + 1
+                                self._record_change_c(j, new_lb, ub[j], cur_stamp, chg_cnt_p)
                                 q_tail = self._enqueue_rows_c(j, cur_stamp, q_tail, q_cap)
                                 q_tail = self._propagate_conflicts_c(j, lb, ub, cur_stamp, q_tail, q_cap, chg_cnt_p)
                                 if q_tail < 0:
@@ -1189,12 +1197,7 @@ cdef class NodePropagator:
                             if self._is_sig_lb_c(j, imp_lb, lb[j]):
                                 new_lb = ub[j] if ub[j] < imp_lb else imp_lb
                                 lb[j] = new_lb
-                                cc = chg_cnt_p[0]
-                                if cc < self.chg_cap:
-                                    self.chg_var[cc] = j
-                                    self.chg_lb[cc] = new_lb
-                                    self.chg_ub[cc] = ub[j]
-                                    chg_cnt_p[0] = cc + 1
+                                self._record_change_c(j, new_lb, ub[j], cur_stamp, chg_cnt_p)
                                 q_tail = self._enqueue_rows_c(j, cur_stamp, q_tail, q_cap)
                                 q_tail = self._propagate_conflicts_c(j, lb, ub, cur_stamp, q_tail, q_cap, chg_cnt_p)
                                 if q_tail < 0:
@@ -1206,12 +1209,7 @@ cdef class NodePropagator:
                             if self._is_sig_ub_c(j, imp_ub, ub[j]):
                                 new_ub = lb[j] if lb[j] > imp_ub else imp_ub
                                 ub[j] = new_ub
-                                cc = chg_cnt_p[0]
-                                if cc < self.chg_cap:
-                                    self.chg_var[cc] = j
-                                    self.chg_lb[cc] = lb[j]
-                                    self.chg_ub[cc] = new_ub
-                                    chg_cnt_p[0] = cc + 1
+                                self._record_change_c(j, lb[j], new_ub, cur_stamp, chg_cnt_p)
                                 q_tail = self._enqueue_rows_c(j, cur_stamp, q_tail, q_cap)
                                 q_tail = self._propagate_conflicts_c(j, lb, ub, cur_stamp, q_tail, q_cap, chg_cnt_p)
                                 if q_tail < 0:

@@ -89,6 +89,7 @@ class SolverConfig:
     base_estimate_period: int = 5
     rounding_initial_mask_no_inc: int = 3
     rounding_initial_mask_with_inc: int = 7
+    is_sub_mip: bool = False
 
     def apply_profile(self, profile: StrategyProfile | None) -> None:
         """Apply algorithmic parameters for the given StrategyProfile.
@@ -96,7 +97,7 @@ class SolverConfig:
         Never modifies numerical tolerances, thread count, simplex/iteration limits,
         just_take_feasible, or enable_dynamic_adaptation.
         """
-        if profile is None or profile == StrategyProfile.AUTO:
+        if profile is None or profile == StrategyProfile.AUTO or self.is_sub_mip:
             return
         if profile == StrategyProfile.BALANCED:
             self.max_cut_rounds_root = 20
@@ -232,6 +233,7 @@ class SolverConfig:
             strategy_profile=StrategyProfile.BALANCED,
             enable_dynamic_adaptation=False,
             extract_features=False,
+            is_sub_mip=True,
         )
 
     @classmethod
