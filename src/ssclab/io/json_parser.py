@@ -29,14 +29,39 @@ _VALID_JSON_VAR_TYPES = frozenset({"integer", "binary", "semicont", "integer-sem
 
 
 class JsonProblem:
-    """Wrapper representing a problem formulated in JSON (string, file Path, or dict)."""
+    """Wrapper representing an LP or MILP problem formulated in JSON.
+
+    Accepts a raw JSON string, a `pathlib.Path` to a `.json` file, or an
+    already-parsed Python `dict`. Pass a `JsonProblem` directly to
+    `LP(json_problem)`, `MILP(json_problem)`, `LP.from_json()`, or
+    `MILP.from_json()`.
+
+    Attributes:
+        source: Original JSON string, file `Path`, or `dict`.
+    """
 
     def __init__(self, source: str | Path | dict[str, Any]) -> None:
+        """Initialize a `JsonProblem` wrapper.
+
+        Args:
+            source: Raw JSON text, path to a UTF-8 `.json` file, or Python `dict`.
+
+        Raises:
+            LPException: If `source` is `None`.
+        """
         if source is None:
             raise LPException("JsonProblem source must not be None")
         self.source = source
 
     def load(self) -> dict[str, Any]:
+        """Parse and return the root JSON object as a Python dictionary.
+
+        Returns:
+            Parsed JSON root `dict`.
+
+        Raises:
+            ParseException: If the input is not a valid JSON object or has invalid syntax.
+        """
         if isinstance(self.source, dict):
             return self.source
         if isinstance(self.source, Path):

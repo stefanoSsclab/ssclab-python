@@ -6,7 +6,7 @@ from enum import Enum
 
 
 class GoalType(Enum):
-    """Optimization sense for the objective function."""
+    """Optimization sense for the linear objective function (`MAX` or `MIN`)."""
 
     MAX = "max"
     MIN = "min"
@@ -16,7 +16,13 @@ class GoalType(Enum):
 
 
 class ConsType(Enum):
-    """Constraint / declaration relation type."""
+    """Constraint relation or matrix-form variable/SOS declaration type.
+
+    Linear row relations: `EQ` (`=`), `LE` (`<=`), `GE` (`>=`).
+    Variable bounds and domain declarations: `UPPER`, `LOWER`, `INT`, `BIN`, `SEMICONT`.
+    Special Ordered Set declarations: `SOS1`, `SOS1_BIN`, `SOS1_BIN_FORCE`,
+    `SOS1_INT`, `SOS2`, `SOS2_BIN`, `SOS2_BIN_FORCE`, `SOS2_INT`.
+    """
 
     EQ = "eq"
     LE = "le"
@@ -37,6 +43,7 @@ class ConsType(Enum):
 
     @property
     def is_sos(self) -> bool:
+        """Whether this `ConsType` represents an SOS1 or SOS2 declaration."""
         return self in (
             ConsType.SOS1,
             ConsType.SOS1_BIN,
@@ -53,7 +60,7 @@ class ConsType(Enum):
 
 
 class VarType(Enum):
-    """Variable domain type."""
+    """Decision variable domain type (`REAL`, `INTEGER`, or `BINARY`)."""
 
     REAL = "continuous"
     INTEGER = "integer"
@@ -64,7 +71,14 @@ class VarType(Enum):
 
 
 class SosType(Enum):
-    """Special Ordered Set (SOS1 / SOS2) group variant."""
+    """Special Ordered Set (`SOS1` / `SOS2`) group variant.
+
+    - `SOS1*`: at most one variable in the group may be nonzero.
+    - `SOS2*`: at most two adjacent variables in the group may be nonzero.
+    - `*_BIN`: member variables are binary (`{0, 1}`).
+    - `*_BIN_FORCE`: binary members with exact sum (`1` for SOS1, `2` for SOS2).
+    - `*_INT`: member variables are general integers.
+    """
 
     SOS1 = "sos1"
     SOS1_BIN = "sos1:bin"
@@ -77,14 +91,17 @@ class SosType(Enum):
 
     @property
     def order(self) -> int:
+        """SOS order: `1` for SOS1 variants, `2` for SOS2 variants."""
         return 1 if self.name.startswith("SOS1") else 2
 
     @property
     def is_forced(self) -> bool:
+        """Whether the SOS group enforces an exact unit/pair sum (`*_FORCE`)."""
         return self in (SosType.SOS1_BIN_FORCE, SosType.SOS2_BIN_FORCE)
 
     @property
     def is_binary(self) -> bool:
+        """Whether member variables are restricted to `{0, 1}`."""
         return self in (
             SosType.SOS1_BIN,
             SosType.SOS1_BIN_FORCE,
@@ -94,11 +111,17 @@ class SosType(Enum):
 
     @property
     def is_integer(self) -> bool:
+        """Whether member variables are restricted to general integer values (`*_INT`)."""
         return self in (SosType.SOS1_INT, SosType.SOS2_INT)
 
 
 class SolutionType(Enum):
-    """Termination status returned by the LP/MILP solver."""
+    """Termination status returned by `LP.resolve()` and `MILP.resolve()`.
+
+    Includes both classical SSC names (`OPTIMUM`, `VUOTUM`, `ILLIMITATUM`,
+    `MAX_ITERATIUM`, `MAX_NUM_SIMPLEX`, `FEASIBLE`) and standard English aliases
+    (`OPTIMAL`, `INFEASIBLE`, `UNBOUNDED`, `UNLIMITED`, `MAX_ITERATIONS`).
+    """
 
     OPTIMUM = "optimal solution"
     ILLIMITATUM = "Solution unlimited/optimal unlimited"
@@ -181,6 +204,7 @@ class Epsilon(Enum):
 
     @property
     def numeric_value(self) -> float:
+        """Floating-point value of this tolerance preset."""
         return float(self.value)
 
 

@@ -17,7 +17,14 @@ from .types import ConsType, GoalType, SolutionDetail, SolutionType, VarType
 
 @dataclass
 class SolutionConstraint:
-    """Evaluated LHS vs RHS of a constraint in a primal or dual solution."""
+    """Evaluated left-hand side vs. right-hand side of a constraint in a solution.
+
+    Attributes:
+        name: Constraint name (or variable name for dual constraints).
+        value: Evaluated left-hand side `a^T x` (or `A^T y` in a dual solution).
+        rel: Constraint relation (`ConsType.LE`, `ConsType.GE`, or `ConsType.EQ`).
+        rhs: Right-hand side value `b` (or primal objective coefficient `c` in a dual solution).
+    """
 
     name: str
     value: float
@@ -26,11 +33,22 @@ class SolutionConstraint:
 
     @property
     def lhs(self) -> float:
+        """Evaluated left-hand side value (alias for `value`)."""
         return self.value
 
 
 class Solution:
-    """Primal solution returned by LP or MILP."""
+    """Primal solution returned by `LP` or `MILP`.
+
+    Provides access to the optimal objective value, individual decision
+    variables (by name or as a NumPy vector / dictionary), and evaluated
+    constraint activities.
+
+    Attributes:
+        solution_type: Termination status associated with this solution.
+        is_feasible_solution: `True` if the solver stopped early at a feasible
+            incumbent rather than proving optimality.
+    """
 
     def __init__(
         self,
@@ -39,6 +57,7 @@ class Solution:
         values: Sequence[float] | np.ndarray | None,
         is_feasible_solution: bool = False,
     ) -> None:
+        """Construct a primal `Solution` in the original problem's coordinate space."""
         self.solution_type: SolutionType = solution_type
         self._original_problem: PLProblem = original_problem
         self.is_feasible_solution: bool = bool(is_feasible_solution)
@@ -52,23 +71,28 @@ class Solution:
 
     @property
     def variables(self) -> list[Variable]:
+        """List of decision `Variable` objects populated with their solved values."""
         return self._variables
 
     @property
     def values(self) -> np.ndarray:
+        """1-D `float64` NumPy array of solved decision variable values."""
         return np.array([v.value for v in self._variables], dtype=np.float64)
 
     @property
     def value(self) -> float:
+        """Objective function value `c^T x` evaluated at this solution."""
         z = float(np.dot(self.values, self._original_problem.c))
         return 0.0 if z == 0.0 else z
 
     @property
     def optimum_value(self) -> float:
+        """Objective function value `c^T x` (alias for `value`)."""
         return self.value
 
     @property
     def constraints(self) -> list[SolutionConstraint]:
+        """List of all primal constraints with their evaluated LHS activities."""
         vals = self.values
         result: list[SolutionConstraint] = []
         for idx, ic in enumerate(self._original_problem.constraints):
@@ -78,17 +102,38 @@ class Solution:
         return result
 
     def get_variable(self, name: str) -> Variable:
+        """Look up a decision variable by its name.
+
+        Args:
+            name: Variable identifier as declared in the problem.
+
+        Returns:
+            The matching `Variable` instance with its solved `value`.
+
+        Raises:
+            SimplexException: If no variable with `name` exists in the solution.
+        """
         for v in self._variables:
             if v.name == name:
                 return v
         raise SimplexException(f"Variable not found in solution: {name}")
 
     def as_dict(self) -> dict[str, float]:
+        """Return a mapping `{variable_name: value}` for all decision variables."""
         return {v.name: v.value for v in self._variables}
 
 
 class DualSolution:
-    """Dual solution in the coordinate space of the original primal LP."""
+    """Dual solution in the coordinate space of the original primal LP.
+
+    Provides shadow prices (Lagrange / dual multipliers `y` associated with
+    primal constraints), reduced costs (`r` associated with primal variables),
+    the dual objective value (satisfying strong duality `b^T y + r^T x = c^T x`),
+    and the evaluated dual constraints `A^T y` vs. `c`.
+
+    Attributes:
+        solution_type: Termination status (`SolutionType.OPTIMAL`).
+    """
 
     def __init__(
         self,
@@ -98,6 +143,7 @@ class DualSolution:
         shadow_prices: Sequence[float] | np.ndarray | None,
         reduced_costs: Sequence[float] | np.ndarray | None,
     ) -> None:
+        """Construct a `DualSolution` from optimal primal values, shadow prices, and reduced costs."""
         self.solution_type: SolutionType = solution_type
         self._original_problem: PLProblem = original_problem
 
@@ -168,39 +214,69 @@ class DualSolution:
 
     @property
     def variables(self) -> list[Variable]:
+        """Dual variables (one per primal constraint) with sign bounds and shadow-price values."""
         return self._dual_variables
 
     @property
     def values(self) -> np.ndarray:
+        """Copy of the shadow-price vector `y` as a 1-D `float64` NumPy array."""
         return self._shadow_prices.copy()
 
     @property
     def shadow_prices(self) -> np.ndarray:
+        """Copy of the shadow-price (dual multiplier) vector `y`, one entry per primal constraint."""
         return self._shadow_prices.copy()
 
     @property
     def reduced_costs(self) -> np.ndarray:
+        """Copy of the reduced-cost vector `r`, one entry per primal variable."""
         return self._reduced_costs.copy()
 
     @property
     def value(self) -> float:
+        """Optimal dual objective value (`b^T y + r^T x`), matching the primal optimum by strong duality."""
         return self._dual_optimum_value
 
     @property
     def optimum_value(self) -> float:
+        """Optimal dual objective value (alias for `value`)."""
         return self._dual_optimum_value
 
     @property
     def primal_variable_names(self) -> list[str]:
+        """Ordered list of primal variable names corresponding to `reduced_costs`."""
         return list(self._primal_var_names)
 
     def get_shadow_price(self, constraint_name: str) -> float:
+        """Return the shadow price (dual multiplier) for a named primal constraint.
+
+        Args:
+            constraint_name: Constraint identifier (or `"constraint1"`, `"constraint2"`, ...
+                for unnamed constraints).
+
+        Returns:
+            Shadow price of the constraint.
+
+        Raises:
+            SimplexException: If no constraint with `constraint_name` exists.
+        """
         for i, dv in enumerate(self._dual_variables):
             if dv.name == constraint_name:
                 return float(self._shadow_prices[i])
         raise SimplexException(f"Constraint not found in dual solution: {constraint_name}")
 
     def get_reduced_cost(self, var_name: str) -> float:
+        """Return the reduced cost for a named primal decision variable.
+
+        Args:
+            var_name: Primal variable identifier.
+
+        Returns:
+            Reduced cost of the variable at the optimal basis.
+
+        Raises:
+            SimplexException: If no variable with `var_name` exists.
+        """
         for j, name in enumerate(self._primal_var_names):
             if name == var_name:
                 return float(self._reduced_costs[j])
@@ -208,6 +284,7 @@ class DualSolution:
 
     @property
     def constraints(self) -> list[SolutionConstraint]:
+        """Evaluated dual constraints (`A^T y` vs. primal objective coefficients `c`)."""
         orig_vars = self._original_problem.variables
         list_cons = self._original_problem.constraints
         maximize = self._original_problem.goal_type == GoalType.MAX
@@ -246,7 +323,13 @@ _STATUS_TO_JSON = {
 
 
 class JsonSolution:
-    """JSON representation of an LP or MILP solution (matching Java JsonSolution)."""
+    """Structured JSON serializer for LP and MILP solutions.
+
+    Returned by `LP.get_solution_as_json` and `MILP.get_solution_as_json`.
+    Supports optional inclusion of solver metadata, variable bounds and types,
+    evaluated constraints, LP relaxation (`MILP`), and dual solutions (`LP`)
+    via `SolutionDetail` flags.
+    """
 
     def __init__(
         self,
@@ -257,6 +340,7 @@ class JsonSolution:
         dual_solution: DualSolution | None = None,
         details: Iterable[SolutionDetail] = (),
     ) -> None:
+        """Build a `JsonSolution` document from solve outputs and `SolutionDetail` flags."""
         self._details = set(details)
         self._solution_type = solution_type
         self._is_formatted = False
@@ -403,18 +487,36 @@ class JsonSolution:
         return section
 
     def formatted(self, is_formatted: bool = True) -> JsonSolution:
+        """Enable or disable pretty-printed (4-space indented) JSON output.
+
+        Args:
+            is_formatted: `True` for indented JSON; `False` for compact single-line JSON.
+
+        Returns:
+            `self` for fluent method chaining.
+        """
         self._is_formatted = bool(is_formatted)
         return self
 
     def to_dict(self) -> dict[str, Any]:
+        """Return the underlying JSON-serializable Python dictionary."""
         return self._model
 
     def to_json(self) -> str:
+        """Serialize the solution to a JSON string (formatted or compact)."""
         if self._is_formatted:
             return json.dumps(self._model, indent=4)
         return json.dumps(self._model, separators=(",", ":"))
 
     def save_to_file(self, path: str | Path) -> JsonSolution:
+        """Write the serialized JSON solution to a UTF-8 file on disk.
+
+        Args:
+            path: Destination file path.
+
+        Returns:
+            `self` for fluent method chaining.
+        """
         Path(path).write_text(self.to_json(), encoding="utf-8")
         return self
 

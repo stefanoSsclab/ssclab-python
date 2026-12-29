@@ -15,3 +15,4 @@ note_nuova_versione.txt
 benchmark/
 benchmark_results/
 run_benchmark_python.bat
+site/

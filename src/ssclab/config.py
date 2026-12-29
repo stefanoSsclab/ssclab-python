@@ -19,7 +19,15 @@ def _resolve_eps(value: Epsilon | float | None, default: float) -> float:
 
 @dataclass
 class Epsilons:
-    """User-configurable numerical tolerances matching Java Epsilons."""
+    """User-configurable numerical tolerances for LP and MILP solving.
+
+    Attributes:
+        epsilon: Core simplex tolerance controlling primal and dual feasibility
+            (default `1e-10`).
+        iepsilon: Integrality tolerance for testing integer and binary variables
+            in MILP (default `1e-8`).
+        cepsilon: Post-solve constraint feasibility check tolerance (default `1e-8`).
+    """
 
     epsilon: Epsilon | float = Epsilon._1E_M10
     iepsilon: Epsilon | float = Epsilon._1E_M8
@@ -27,20 +35,30 @@ class Epsilons:
 
     @property
     def epsilon_value(self) -> float:
+        """Resolved `float` value of the core simplex tolerance `epsilon`."""
         return _resolve_eps(self.epsilon, 1e-10)
 
     @property
     def iepsilon_value(self) -> float:
+        """Resolved `float` value of the integrality tolerance `iepsilon`."""
         return _resolve_eps(self.iepsilon, 1e-8)
 
     @property
     def cepsilon_value(self) -> float:
+        """Resolved `float` value of the constraint feasibility tolerance `cepsilon`."""
         return _resolve_eps(self.cepsilon, 1e-8)
 
 
 @dataclass
 class SolverConfig:
-    """Internal numerical tolerances and algorithmic parameters for LP/MILP."""
+    """Numerical tolerances and algorithmic parameters for the LP and MILP engines.
+
+    Controls simplex tolerances (`primal_tol`, `dual_tol`, `pivot_tol`),
+    Branch-and-Cut limits (`num_threads`, `max_simplexes`, `max_lp_iterations`),
+    presolve, cutting planes, primal heuristics (rounding, diving, RINS),
+    strong/reliability branching, `strategy_profile`, and online dynamic
+    adaptation.
+    """
 
     primal_tol: float = 1e-9
     dual_tol: float = 1e-9
@@ -245,6 +263,18 @@ class SolverConfig:
         max_lp_iterations: int = 10_000_000,
         just_take_feasible: bool = False,
     ) -> SolverConfig:
+        """Construct a `SolverConfig` from user-level `Epsilons` and solve limits.
+
+        Args:
+            epsilons: Optional `Epsilons` instance (defaults used if `None`).
+            num_threads: Number of worker threads for Branch-and-Cut.
+            max_simplexes: Maximum total LP simplex solves across the search tree.
+            max_lp_iterations: Maximum simplex iterations per LP solve.
+            just_take_feasible: Whether to stop at the first feasible solution.
+
+        Returns:
+            A populated `SolverConfig` instance.
+        """
         eps = epsilons.epsilon_value if epsilons is not None else 1e-10
         ieps = epsilons.iepsilon_value if epsilons is not None else 1e-8
         ceps = epsilons.cepsilon_value if epsilons is not None else 1e-8
@@ -266,7 +296,16 @@ class SolverConfig:
 
 @dataclass
 class SolverStats:
-    """Performance and numerical diagnostic statistics for LP/MILP solves."""
+    """Performance, Branch-and-Cut, and numerical diagnostic statistics for a solve.
+
+    Populated after `LP.resolve()` or `MILP.resolve()` and accessible via
+    `solver.stats`. Tracks explored/pruned nodes, LP simplex solves and
+    iterations, timing breakdowns (in nanoseconds), cutting-plane counts by
+    family (`gmi_cuts`, `mir_cuts`, `cover_cuts`, `clique_cuts`,
+    `flow_cover_cuts`), presolve reductions, root/best bounds, incumbent
+    objective, maximum primal/dual residuals, and the resolved
+    `StrategyProfile`.
+    """
 
     nodes_explored: int = 0
     nodes_pruned_by_bound: int = 0
@@ -311,6 +350,7 @@ class SolverStats:
     model_features: np.ndarray | None = None
 
     def record_residual(self, primal_res: float, dual_res: float) -> None:
+        """Update `max_primal_residual` and `max_dual_residual` if the given residuals are larger."""
         if primal_res > self.max_primal_residual:
             self.max_primal_residual = primal_res
         if dual_res > self.max_dual_residual:
@@ -318,7 +358,15 @@ class SolverStats:
 
 
 class BasisStatus:
-    """Variable basis status constants (matching Java BasisSnapshot)."""
+    """Simplex variable basis status codes used by `BasisSnapshot`.
+
+    Attributes:
+        BASIC: Variable is in the current simplex basis (`0`).
+        AT_LOWER: Non-basic variable fixed at its lower bound (`1`).
+        AT_UPPER: Non-basic variable fixed at its upper bound (`2`).
+        FIXED: Non-basic variable with `lb == ub` (`3`).
+        FREE: Non-basic free variable at value `0` (`4`).
+    """
 
     BASIC = 0
     AT_LOWER = 1
@@ -328,11 +376,25 @@ class BasisStatus:
 
 
 class BasisSnapshot:
-    """Lightweight basis snapshot for warm-starting child nodes in Branch-and-Cut."""
+    """Lightweight simplex basis snapshot for warm-starting Branch-and-Cut child nodes.
+
+    Attributes:
+        basis: `int32` array of length `num_rows` listing basic variable indices.
+        var_status: `int8` array of `BasisStatus` codes for all variables.
+        num_rows: Number of active rows represented by the basis.
+    """
 
     __slots__ = ("basis", "var_status", "num_rows")
 
     def __init__(self, basis: np.ndarray, var_status: np.ndarray, num_rows: int, copy: bool = True) -> None:
+        """Capture a simplex basis state.
+
+        Args:
+            basis: Array of basic variable indices.
+            var_status: Array of `BasisStatus` codes per variable.
+            num_rows: Number of basis rows to retain.
+            copy: If `True`, copies the input arrays so later pivots do not mutate the snapshot.
+        """
         self.num_rows = int(num_rows)
         if copy:
             self.basis = np.array(basis[: self.num_rows], dtype=np.int32, copy=True)

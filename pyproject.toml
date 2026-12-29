@@ -57,6 +57,11 @@ dev = [
     "setuptools>=68",
     "wheel",
 ]
+docs = [
+    "mkdocs>=1.6,<2",
+    "mkdocs-material>=9.5",
+    "mkdocstrings[python]>=0.26",
+]
 
 [tool.setuptools.package-data]
 ssclab = ["py.typed"]

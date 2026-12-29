@@ -23,7 +23,20 @@ SOS_TYPE_2 = 2
 
 @dataclass
 class Variable:
-    """Decision variable metadata and (after solve) optimal value."""
+    """Decision variable metadata, bounds, domain type, and optimal value.
+
+    Attributes:
+        name: Variable identifier (e.g., `"x1"`, `"X1"`).
+        var_type: Domain type (`VarType.REAL`, `VarType.INTEGER`, or `VarType.BINARY`).
+        lower: Lower bound (`0.0` by default; `-math.inf` if unbounded below).
+        upper: Upper bound (`math.inf` by default).
+        is_free: `True` if the variable is unbounded below (`lower == -math.inf`).
+        value: Numerical value assigned to the variable in a solved `Solution`.
+        is_semicont: `True` if the variable is semi-continuous (`x == 0` or
+            `lower_semicont <= x <= upper_semicont`).
+        lower_semicont: Strictly positive lower bound of the active semi-continuous interval.
+        upper_semicont: Upper bound of the active semi-continuous interval.
+    """
 
     name: str = ""
     var_type: VarType = VarType.REAL
@@ -38,24 +51,33 @@ class Variable:
 
     @property
     def is_upper_infinite(self) -> bool:
+        """Whether the upper bound is infinite."""
         return math.isinf(self.upper)
 
     @property
     def is_lower_infinite(self) -> bool:
+        """Whether the lower bound is infinite."""
         return math.isinf(self.lower)
 
     def reset_upper_lower(self) -> None:
+        """Reset variable bounds to the standard LP default `[0, +inf)`."""
         self.lower = 0.0
         self.upper = math.inf
         self.is_free = False
         self._is_lower_modified = False
 
     def reset_lower(self) -> None:
+        """Reset only the lower bound to `0.0` and clear the free-variable flag."""
         self.lower = 0.0
         self.is_free = False
         self._is_lower_modified = False
 
     def set_lower(self, lower: float | None) -> None:
+        """Set the variable lower bound.
+
+        Args:
+            lower: Finite lower bound, or `None` / `math.nan` for `-math.inf` (unbounded below).
+        """
         if lower is None or math.isnan(lower):
             self.lower = -math.inf
         else:
@@ -63,12 +85,25 @@ class Variable:
         self._is_lower_modified = True
 
     def set_upper(self, upper: float | None) -> None:
+        """Set the variable upper bound.
+
+        Args:
+            upper: Finite upper bound, or `None` / `math.nan` for `+math.inf` (unbounded above).
+        """
         if upper is None or math.isnan(upper):
             self.upper = math.inf
         else:
             self.upper = float(upper)
 
     def configure_free(self) -> None:
+        """Validate bound consistency and finalize the `is_free` flag.
+
+        If no explicit lower bound was set and `upper < 0`, the lower bound is
+        extended to `-math.inf`.
+
+        Raises:
+            LPException: If `lower > upper`.
+        """
         if self._is_lower_modified:
             if self.lower > self.upper:
                 raise LPException(
@@ -81,6 +116,7 @@ class Variable:
             self.is_free = True
 
     def clone(self) -> Variable:
+        """Return an independent copy of this `Variable`."""
         return Variable(
             name=self.name,
             var_type=self.var_type,
@@ -96,9 +132,23 @@ class Variable:
 
 
 class LinearObjectiveFunction:
-    """Objective function defined by coefficient vector and optimization sense."""
+    """Linear objective function `c^T x` with optimization sense (`MIN` or `MAX`).
+
+    Attributes:
+        goal_type: Optimization sense (`GoalType.MIN` or `GoalType.MAX`).
+        c: 1-D `float64` NumPy array of objective coefficients.
+    """
 
     def __init__(self, coefficients: Sequence[float] | np.ndarray, goal_type: GoalType) -> None:
+        """Initialize a linear objective function.
+
+        Args:
+            coefficients: 1-D sequence or NumPy array of objective coefficients `c`.
+            goal_type: Optimization sense (`GoalType.MAX` or `GoalType.MIN`).
+
+        Raises:
+            LPException: If `coefficients` is `None`, not 1-D, or `goal_type` is invalid.
+        """
         if goal_type is None or not isinstance(goal_type, GoalType):
             raise LPException("GoalType must be GoalType.MAX or GoalType.MIN")
         if coefficients is None:
@@ -110,11 +160,24 @@ class LinearObjectiveFunction:
 
     @property
     def type(self) -> GoalType:
+        """Optimization sense (`GoalType.MIN` or `GoalType.MAX`)."""
         return self.goal_type
 
 
 class Constraint:
-    """Matrix-form constraint / bound / variable-type declaration."""
+    """Matrix-form linear constraint, variable bound, integrality, or SOS declaration.
+
+    Represents a row `a^T x <rel> rhs` for standard linear constraints (`LE`,
+    `GE`, `EQ`), or a vector-encoded declaration for variable bounds (`UPPER`,
+    `LOWER`), domain types (`INT`, `BIN`, `SEMICONT`), and Special Ordered Sets
+    (`SOS1*`, `SOS2*`) where `rhs` is typically `math.nan`.
+
+    Attributes:
+        a: 1-D `float64` NumPy array of coefficients (or bound/weight entries).
+        rel: Relation or declaration type (`ConsType`).
+        rhs: Right-hand side scalar (`math.nan` for non-row declarations).
+        name: Optional constraint name.
+    """
 
     def __init__(
         self,
@@ -123,6 +186,17 @@ class Constraint:
         rhs: float,
         name: str | None = None,
     ) -> None:
+        """Initialize a matrix-form constraint or declaration.
+
+        Args:
+            a: 1-D sequence or array of coefficients (one entry per decision variable).
+            rel: Constraint relation or declaration type (`ConsType`).
+            rhs: Right-hand side value (use `math.nan` or `LP.NaN` for bound/type/SOS rows).
+            name: Optional constraint identifier used in solution reporting.
+
+        Raises:
+            LPException: If `a` is `None`, not 1-D, or `rel` is not a `ConsType`.
+        """
         if a is None:
             raise LPException("Constraint LHS coefficients must not be None")
         if rel is None or not isinstance(rel, ConsType):
@@ -136,17 +210,31 @@ class Constraint:
 
 
 class ListConstraints:
-    """Mutable container of Constraint objects (matching Java ListConstraints)."""
+    """Mutable collection of `Constraint` objects for matrix-form problem construction."""
 
     def __init__(self, constraints: Iterable[Constraint] | None = None) -> None:
+        """Initialize an empty or pre-populated constraint list.
+
+        Args:
+            constraints: Optional iterable of initial `Constraint` instances.
+        """
         self._items: list[Constraint] = list(constraints) if constraints is not None else []
 
     def add(self, constraint: Constraint) -> ListConstraints:
+        """Append a `Constraint` to the list.
+
+        Args:
+            constraint: The constraint or declaration to add.
+
+        Returns:
+            `self` for fluent method chaining.
+        """
         self._items.append(constraint)
         return self
 
     @property
     def constraints(self) -> list[Constraint]:
+        """Underlying list of `Constraint` objects."""
         return self._items
 
     def __len__(self) -> int:
@@ -167,18 +255,33 @@ class SosGroupVar:
 
 @dataclass
 class SosGroup:
-    """Special Ordered Set group of variables in a PLProblem."""
+    """Special Ordered Set (`SOS1` or `SOS2`) group of ordered variables in a `PLProblem`.
+
+    In an `SOS1` group at most one variable may be nonzero; in an `SOS2` group
+    at most two adjacent variables (in the order stored in `vars`) may be nonzero.
+
+    Attributes:
+        sos_type: SOS variant (`SosType`).
+        vars: Ordered list of variable references participating in the SOS group.
+    """
 
     sos_type: SosType
     vars: list[SosGroupVar] = field(default_factory=list)
 
     def add_var(self, name: str, index: int) -> None:
+        """Append a variable to this SOS group in adjacency order.
+
+        Args:
+            name: Variable name.
+            index: Zero-based column index in the parent `PLProblem`.
+        """
         self.vars.append(SosGroupVar(name=name, index=index))
 
     def __len__(self) -> int:
         return len(self.vars)
 
     def clone(self) -> SosGroup:
+        """Return a deep copy of this `SosGroup`."""
         return SosGroup(
             sos_type=self.sos_type,
             vars=[SosGroupVar(v.name, v.index) for v in self.vars],
@@ -187,7 +290,16 @@ class SosGroup:
 
 @dataclass
 class InternalConstraint:
-    """Normalized linear constraint (EQ, LE, or GE) stored inside PLProblem."""
+    """Normalized linear constraint (`EQ`, `LE`, or `GE`) stored inside `PLProblem`.
+
+    Represents `ai^T x <rel> bi`.
+
+    Attributes:
+        ai: 1-D `float64` NumPy array of left-hand side coefficients.
+        bi: Right-hand side scalar.
+        rel: Relation type (`ConsType.EQ`, `ConsType.LE`, or `ConsType.GE`).
+        name: Optional constraint name.
+    """
 
     ai: np.ndarray
     bi: float
@@ -201,6 +313,17 @@ class InternalConstraint:
         rel: ConsType,
         name: str | None = None,
     ) -> None:
+        """Initialize a normalized linear constraint.
+
+        Args:
+            ai: 1-D sequence or array of LHS coefficients.
+            bi: Right-hand side scalar.
+            rel: Must be `ConsType.EQ`, `ConsType.LE`, or `ConsType.GE`.
+            name: Optional constraint name.
+
+        Raises:
+            LPException: If `rel` is not `EQ`, `LE`, or `GE`.
+        """
         if rel not in (ConsType.EQ, ConsType.LE, ConsType.GE):
             raise LPException(f"InternalConstraint relation must be EQ, LE, or GE, got {rel}")
         self.ai = np.asarray(ai, dtype=np.float64).copy()
@@ -209,13 +332,31 @@ class InternalConstraint:
         self.name = name
 
     def clone(self) -> InternalConstraint:
+        """Return a deep copy of this `InternalConstraint`."""
         return InternalConstraint(self.ai.copy(), self.bi, self.rel, self.name)
 
 
 class PLProblem:
-    """Parsed high-level LP/MILP formulation in original user coordinates."""
+    """Parsed high-level LP/MILP formulation in original user coordinates.
+
+    Acts as the intermediate model produced by all parsers (text, MPS, JSON,
+    matrix) before conversion to the canonical minimization `MipModel`.
+
+    Attributes:
+        variables: Ordered list of decision `Variable` definitions.
+        c: 1-D `float64` NumPy array of original objective coefficients.
+        goal_type: Optimization sense (`GoalType.MAX` or `GoalType.MIN`).
+        constraints: List of normalized `InternalConstraint` rows.
+        sos_groups: List of `SosGroup` declarations (for MILP models).
+    """
 
     def __init__(self, num_vars: int, goal_type: GoalType = GoalType.MAX) -> None:
+        """Initialize a `PLProblem` with `num_vars` default-named variables (`X1`, `X2`, ...).
+
+        Args:
+            num_vars: Number of decision variables.
+            goal_type: Optimization sense (`GoalType.MAX` by default).
+        """
         self.variables: list[Variable] = [Variable(name=f"X{j + 1}") for j in range(num_vars)]
         self.c: np.ndarray = np.zeros(num_vars, dtype=np.float64)
         self.goal_type: GoalType = goal_type
@@ -224,35 +365,49 @@ class PLProblem:
 
     @property
     def num_vars(self) -> int:
+        """Number of decision variables in the formulation."""
         return len(self.variables)
 
     @property
     def num_constraints(self) -> int:
+        """Number of linear constraints in the formulation."""
         return len(self.constraints)
 
     def set_var_name(self, index: int, name: str) -> None:
+        """Rename the decision variable at `index`."""
         self.variables[index].name = name
 
     def set_obj_coeff(self, index: int, value: float) -> None:
+        """Set the objective coefficient for variable `index`."""
         self.c[index] = float(value)
 
     def add_constraint(self, constraint: InternalConstraint) -> None:
+        """Append a normalized `InternalConstraint` to the model."""
         self.constraints.append(constraint)
 
     def clone_variables(self) -> list[Variable]:
+        """Return a list of cloned `Variable` objects."""
         return [v.clone() for v in self.variables]
 
     def configure_free(self) -> None:
+        """Finalize bound consistency and free-variable flags for all variables."""
         for var in self.variables:
             var.configure_free()
 
     def configure_binary(self) -> None:
+        """Enforce `[0, 1]` bounds on all variables marked `VarType.BINARY`."""
         for var in self.variables:
             if var.var_type == VarType.BINARY:
                 var.set_upper(1.0)
                 var.set_lower(0.0)
 
     def configure_semicont(self) -> None:
+        """Validate and normalize bounds for all semi-continuous variables.
+
+        Raises:
+            LPException: If a semi-continuous variable has non-positive bounds
+                or an active interval containing zero.
+        """
         for var in self.variables:
             if var.is_semicont:
                 upper = var.upper
@@ -276,10 +431,22 @@ class PLProblem:
 
     @property
     def has_sos_groups(self) -> bool:
+        """Whether the formulation contains at least one SOS1/SOS2 group."""
         return len(self.sos_groups) > 0
 
     def to_mip_model(self, is_milp: bool = False) -> MipModel:
-        """Convert this PLProblem into the canonical minimization MipModel."""
+        """Convert this `PLProblem` into the canonical minimization `MipModel`.
+
+        Maximization objectives are negated internally while recording
+        `maximize=True` so objective values can be mapped back cleanly.
+
+        Args:
+            is_milp: When `True`, preserves integer, binary, semi-continuous,
+                and SOS constraints; when `False`, treats all variables as continuous.
+
+        Returns:
+            Canonical sparse `MipModel` ready for the solver engine.
+        """
         n = self.num_vars
         m = self.num_constraints
         maximize = self.goal_type == GoalType.MAX
@@ -381,7 +548,15 @@ class PLProblem:
 
 @dataclass(frozen=True)
 class SosConstraint:
-    """Canonical SOS1/SOS2 constraint stored inside MipModel."""
+    """Canonical `SOS1`/`SOS2` constraint stored inside `MipModel`.
+
+    Attributes:
+        sos_type: SOS order (`1` for SOS1, `2` for SOS2).
+        forced: If `True`, enforces exact unit/pair sum (`sum(x) == 1` for SOS1,
+            `sum(x) == 2` for SOS2).
+        binary: If `True`, member variables are restricted to `{0, 1}`.
+        var_indices: Ordered `int32` NumPy array of column indices.
+    """
 
     sos_type: int  # SOS_TYPE_1 or SOS_TYPE_2
     forced: bool
@@ -393,9 +568,13 @@ class MipModel:
     """Canonical internal minimization LP/MILP model.
 
     Always represents:
-        min  obj^T x + obj_offset
-        s.t. row_lhs[i] <= sum_k row_val[i][k] * x[row_col_idx[i][k]] <= row_rhs[i]
-             lb[j] <= x[j] <= ub[j]
+
+    ```text
+    min  obj^T x + obj_offset
+    s.t. row_lhs[i] <= sum_k row_val[i][k] * x[row_col_idx[i][k]] <= row_rhs[i]
+         lb[j] <= x[j] <= ub[j]
+    ```
+
     plus integrality, semicontinuity, and SOS1/SOS2 constraints.
     """
 
@@ -524,23 +703,32 @@ class MipModel:
         return res
 
     def evaluate_original_objective(self, x: np.ndarray) -> float:
+        """Evaluate the original (un-negated) objective function at point `x`."""
         val = self.obj_offset + float(np.dot(self.obj, x[: self.num_vars]))
         return -val if self.maximize else val
 
     def to_original_objective(self, internal_obj: float) -> float:
+        """Convert an internal minimization objective value back to the original sense."""
         if math.isinf(internal_obj) or math.isnan(internal_obj):
             return internal_obj
         return -internal_obj if self.maximize else internal_obj
 
     def to_internal_objective(self, original_obj: float) -> float:
+        """Convert an original-sense objective value into the internal minimization sense."""
         if math.isinf(original_obj) or math.isnan(original_obj):
             return original_obj
         return -original_obj if self.maximize else original_obj
 
     def has_integer_or_binary_vars(self) -> bool:
+        """Return `True` if the model contains at least one integer or binary variable."""
         return bool(np.any(self.var_type != VAR_CONTINUOUS))
 
     def has_pure_integer_objective(self) -> bool:
+        """Return `True` if every feasible integer solution must have an integer objective value.
+
+        Checks objective integrality directly and detects implied-integer
+        continuous variables linked via unit-coefficient equality rows.
+        """
         if abs(self.obj_offset - round(self.obj_offset)) > 1e-12:
             return False
 
@@ -596,6 +784,13 @@ class MipModel:
         return True
 
     def snap_integers(self, x: np.ndarray) -> None:
+        """Round integer/binary entries of `x` in place to exact nearest integers.
+
+        Also snaps near-zero semi-continuous variables (`abs(x[j]) <= 1e-12`) to `0.0`.
+
+        Args:
+            x: Candidate primal solution vector modified in place.
+        """
         from ._core._milp_kernels import snap_integers_fast
 
         if not x.flags["C_CONTIGUOUS"] or x.dtype != np.float64:
@@ -609,6 +804,15 @@ class MipModel:
         snap_integers_fast(x, self.var_type, self.is_semicont_u8, self.num_vars)
 
     def verify_feasibility(self, x: np.ndarray | None, cfg: SolverConfig) -> bool:
+        """Verify primal feasibility of `x` against bounds, rows, integrality, semi-continuity, and SOS constraints.
+
+        Args:
+            x: Candidate primal vector of length at least `num_vars`.
+            cfg: `SolverConfig` providing `feas_check_tol` and `int_tol`.
+
+        Returns:
+            `True` if `x` satisfies all model constraints within tolerance, `False` otherwise.
+        """
         if x is None or len(x) < self.num_vars:
             return False
         from ._core._milp_kernels import verify_feasibility_fast
@@ -685,7 +889,9 @@ class MipModel:
         return SparseMatrix(self.num_vars, self.num_rows, self.row_col_idx, self.row_val)
 
     def copy_lb(self) -> np.ndarray:
+        """Return a copy of the variable lower-bound vector `lb`."""
         return self.lb.copy()
 
     def copy_ub(self) -> np.ndarray:
+        """Return a copy of the variable upper-bound vector `ub`."""
         return self.ub.copy()
